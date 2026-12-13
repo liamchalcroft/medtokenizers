@@ -554,9 +554,10 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span> <span class="o">=</span> <span class="n">loss_fn</span> <span class="ow">or</span> <span class="n">Combined</span><span class="p">()</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">gradient_accumulation_steps</span> <span class="o">=</span> <span class="n">gradient_accumulation_steps</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">max_grad_norm</span> <span class="o">=</span> <span class="n">max_grad_norm</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">callbacks</span> <span class="o">=</span> <span class="n">callbacks</span> <span class="ow">or</span> <span class="p">[</span><span class="n">Logger</span><span class="p">()]</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">callbacks</span> <span class="o">=</span> <span class="n">callbacks</span> <span class="k">if</span> <span class="n">callbacks</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="p">[</span><span class="n">Logger</span><span class="p">()]</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">channels_last</span> <span class="o">=</span> <span class="n">channels_last</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">loss_config</span> <span class="o">=</span> <span class="n">loss_config</span> <span class="ow">or</span> <span class="n">LossConfig</span><span class="p">()</span>
+        <span class="c1"># Only applied when given: the default would zero CombinedPerceptual's weights.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">loss_config</span> <span class="o">=</span> <span class="n">loss_config</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">scheduler</span> <span class="o">=</span> <span class="n">scheduler</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">warmup_scheduler</span> <span class="o">=</span> <span class="n">warmup_scheduler</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">warmup_steps</span> <span class="o">=</span> <span class="n">warmup_steps</span>
@@ -567,7 +568,14 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">model_ema_decay</span> <span class="o">=</span> <span class="n">model_ema_decay</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_ema_state</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]]</span> <span class="o">=</span> <span class="kc">None</span>
 
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">accelerator</span><span class="p">,</span> <span class="s2">"gradient_accumulation_steps"</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"Pass gradient_accumulation_steps to Trainer, not to Accelerator: "</span>
+                <span class="s2">"accelerator.backward() would divide the loss a second time."</span>
+            <span class="p">)</span>
+
         <span class="bp">self</span><span class="o">.</span><span class="n">current_epoch</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">resumed_metrics</span><span class="p">:</span> <span class="nb">dict</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">stop_training</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">nan_tracker</span> <span class="o">=</span> <span class="n">NaNTracker</span><span class="p">(</span><span class="n">threshold</span><span class="o">=</span><span class="n">nan_threshold</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">train_logger</span> <span class="o">=</span> <span class="n">MetricsLogger</span><span class="p">(</span><span class="n">accelerator</span><span class="o">=</span><span class="n">accelerator</span><span class="p">,</span> <span class="n">prefix</span><span class="o">=</span><span class="s2">"train/"</span><span class="p">)</span>
@@ -784,6 +792,9 @@ window.runMermaid = runMermaid;</script>
 
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span><span class="p">,</span> <span class="s2">"has_discriminator"</span><span class="p">,</span> <span class="kc">False</span><span class="p">):</span>
             <span class="k">return</span> <span class="mf">0.0</span><span class="p">,</span> <span class="p">{}</span>
+        <span class="n">start_iter</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span><span class="p">,</span> <span class="s2">"discriminator_start_iter"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span><span class="p">,</span> <span class="s2">"iteration"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&lt;</span> <span class="n">start_iter</span><span class="p">:</span>
+            <span class="k">return</span> <span class="mf">0.0</span><span class="p">,</span> <span class="p">{}</span>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">disc_optimizer</span><span class="o">.</span><span class="n">zero_grad</span><span class="p">(</span><span class="n">set_to_none</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
 
@@ -931,11 +942,6 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">            resume: Optional checkpoint directory path to resume from</span>
 <span class="sd">            max_val_batches: Optional maximum batches for validation (None = full dataset)</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="n">resume</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">load_checkpoint</span><span class="p">(</span><span class="n">resume</span><span class="p">)</span>
-
-        <span class="c1"># Prepare model, optimizer, dataloaders, schedulers</span>
-        <span class="c1"># This is the ONLY place accelerator.prepare() is called</span>
         <span class="n">model</span><span class="p">,</span> <span class="n">optimizer</span><span class="p">,</span> <span class="n">train_loader</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">prepare</span><span class="p">(</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">model</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">optimizer</span><span class="p">,</span> <span class="n">train_loader</span>
         <span class="p">)</span>
@@ -950,6 +956,14 @@ window.runMermaid = runMermaid;</script>
 
         <span class="k">if</span> <span class="n">val_loader</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">val_loader</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">prepare</span><span class="p">(</span><span class="n">val_loader</span><span class="p">)</span>
+
+        <span class="c1"># accelerator.load_state only restores models/optimizers already prepared.</span>
+        <span class="k">if</span> <span class="n">resume</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">load_checkpoint</span><span class="p">(</span><span class="n">resume</span><span class="p">)</span>
+            <span class="k">for</span> <span class="n">cb</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">callbacks</span><span class="p">:</span>
+                <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="n">cb</span><span class="p">,</span> <span class="s2">"seed_best"</span><span class="p">):</span>
+                    <span class="n">cb</span><span class="o">.</span><span class="n">seed_best</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">resumed_metrics</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">cb</span><span class="o">.</span><span class="n">monitor</span><span class="p">))</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_sync_loss_step</span><span class="p">()</span>
 
         <span class="c1"># Initialize EMA state (after accelerator.prepare so weights are on device)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">model_ema_decay</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ema_state</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
@@ -1032,11 +1046,15 @@ window.runMermaid = runMermaid;</script>
                         <span class="n">disc_loss</span><span class="p">,</span> <span class="n">disc_dict</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_disc_train_step</span><span class="p">()</span>
                         <span class="n">loss_dict</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">disc_dict</span><span class="p">)</span>
 
-                    <span class="c1"># global_step only increments on optimizer steps (sync_gradients=True)</span>
-                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">sync_gradients</span><span class="p">:</span>
-                        <span class="bp">self</span><span class="o">.</span><span class="n">global_step</span> <span class="o">+=</span> <span class="mi">1</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">global_step</span> <span class="o">+=</span> <span class="mi">1</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_sync_loss_step</span><span class="p">()</span>
 
                 <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_step</span> <span class="o">%</span> <span class="bp">self</span><span class="o">.</span><span class="n">log_every_steps</span> <span class="o">==</span> <span class="mi">0</span><span class="p">:</span>
+                    <span class="n">loss_dict</span> <span class="o">=</span> <span class="p">{</span>
+                        <span class="o">**</span><span class="n">loss_dict</span><span class="p">,</span>
+                        <span class="s2">"lr"</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">optimizer</span><span class="o">.</span><span class="n">param_groups</span><span class="p">[</span><span class="mi">0</span><span class="p">][</span><span class="s2">"lr"</span><span class="p">],</span>
+                        <span class="s2">"epoch"</span><span class="p">:</span> <span class="n">epoch</span><span class="p">,</span>
+                    <span class="p">}</span>
                     <span class="bp">self</span><span class="o">.</span><span class="n">train_logger</span><span class="o">.</span><span class="n">log_step</span><span class="p">(</span><span class="n">loss_dict</span><span class="p">,</span> <span class="n">step</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">global_step</span><span class="p">)</span>
 
                 <span class="n">pbar</span><span class="o">.</span><span class="n">set_postfix</span><span class="p">({</span><span class="s2">"loss"</span><span class="p">:</span> <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">loss</span><span class="si">:</span><span class="s2">.4f</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span> <span class="s2">"step"</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_step</span><span class="p">})</span>
@@ -1056,6 +1074,19 @@ window.runMermaid = runMermaid;</script>
 
         <span class="bp">self</span><span class="o">.</span><span class="n">_run_callbacks</span><span class="p">(</span><span class="s2">"on_train_end"</span><span class="p">)</span></div>
 
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_sync_loss_step</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Make the loss's adversarial schedule follow ``global_step``."""</span>
+        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span><span class="p">,</span> <span class="s2">"set_step"</span><span class="p">):</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span><span class="o">.</span><span class="n">set_step</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">global_step</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">_adversarial_state</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]:</span>
+<span class="w">        </span><span class="sd">"""Discriminator weights and LeCAM statistics held by the loss."""</span>
+        <span class="k">return</span> <span class="p">{</span>
+            <span class="n">k</span><span class="p">:</span> <span class="n">v</span>
+            <span class="k">for</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span><span class="o">.</span><span class="n">state_dict</span><span class="p">()</span><span class="o">.</span><span class="n">items</span><span class="p">()</span>
+            <span class="k">if</span> <span class="n">k</span><span class="o">.</span><span class="n">startswith</span><span class="p">((</span><span class="s2">"discriminator."</span><span class="p">,</span> <span class="s2">"lecam_loss."</span><span class="p">))</span>
+        <span class="p">}</span>
 
 <div class="viewcode-block" id="Trainer.save_checkpoint">
 <a class="viewcode-back" href="../../../api/training.html#medtokenizers.training.Trainer.save_checkpoint">[docs]</a>
@@ -1099,14 +1130,18 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="n">metadata</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">metadata_dict</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">metadata</span><span class="p">)</span>
 
-        <span class="n">metadata_file</span> <span class="o">=</span> <span class="n">checkpoint_dir</span> <span class="o">/</span> <span class="s2">"metadata.json"</span>
-        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">metadata_file</span><span class="p">,</span> <span class="s2">"w"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">is_main_process</span><span class="p">:</span>
+            <span class="k">return</span>
+
+        <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">checkpoint_dir</span> <span class="o">/</span> <span class="s2">"metadata.json"</span><span class="p">,</span> <span class="s2">"w"</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
             <span class="n">json</span><span class="o">.</span><span class="n">dump</span><span class="p">(</span><span class="n">metadata_dict</span><span class="p">,</span> <span class="n">f</span><span class="p">,</span> <span class="n">indent</span><span class="o">=</span><span class="mi">2</span><span class="p">)</span>
 
-        <span class="c1"># Save EMA state alongside checkpoint</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_ema_state</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">ema_path</span> <span class="o">=</span> <span class="n">checkpoint_dir</span> <span class="o">/</span> <span class="s2">"ema_state.pt"</span>
-            <span class="n">torch</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_ema_state</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">ema_path</span><span class="p">))</span></div>
+            <span class="n">torch</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_ema_state</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">checkpoint_dir</span> <span class="o">/</span> <span class="s2">"ema_state.pt"</span><span class="p">))</span>
+
+        <span class="n">adversarial_state</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_adversarial_state</span><span class="p">()</span>
+        <span class="k">if</span> <span class="n">adversarial_state</span><span class="p">:</span>
+            <span class="n">torch</span><span class="o">.</span><span class="n">save</span><span class="p">(</span><span class="n">adversarial_state</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">checkpoint_dir</span> <span class="o">/</span> <span class="s2">"adversarial_state.pt"</span><span class="p">))</span></div>
 
 
 <div class="viewcode-block" id="Trainer.load_checkpoint">
@@ -1145,7 +1180,11 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"Please use a checkpoint directory with metadata.json"</span>
             <span class="p">)</span>
 
-        <span class="c1"># Load Accelerate state (model, optimizer, registered schedulers)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="p">,</span> <span class="s2">"_models"</span><span class="p">,</span> <span class="kc">None</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"load_checkpoint() must be called after accelerator.prepare(); "</span>
+                <span class="s2">"otherwise model and optimizer state are silently not restored."</span>
+            <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">load_state</span><span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">checkpoint_path</span><span class="p">))</span>
 
         <span class="c1"># Load metadata and restore training state</span>
@@ -1156,6 +1195,7 @@ window.runMermaid = runMermaid;</script>
 
             <span class="bp">self</span><span class="o">.</span><span class="n">current_epoch</span> <span class="o">=</span> <span class="n">metadata</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"epoch"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">global_step</span> <span class="o">=</span> <span class="n">metadata</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"global_step"</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">resumed_metrics</span> <span class="o">=</span> <span class="n">metadata</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"metrics"</span><span class="p">,</span> <span class="p">{})</span> <span class="ow">or</span> <span class="p">{}</span>
 
             <span class="c1"># Validate warmup_steps config matches checkpoint</span>
             <span class="n">saved_warmup_steps</span> <span class="o">=</span> <span class="n">metadata</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"warmup_steps"</span><span class="p">)</span>
@@ -1191,7 +1231,17 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">map_location</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
                 <span class="n">weights_only</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
             <span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_log</span><span class="p">(</span><span class="s2">"Loaded EMA state from checkpoint"</span><span class="p">)</span></div>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_log</span><span class="p">(</span><span class="s2">"Loaded EMA state from checkpoint"</span><span class="p">)</span>
+
+        <span class="n">adversarial_path</span> <span class="o">=</span> <span class="n">checkpoint_path</span> <span class="o">/</span> <span class="s2">"adversarial_state.pt"</span>
+        <span class="k">if</span> <span class="n">adversarial_path</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
+            <span class="n">state</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">load</span><span class="p">(</span>
+                <span class="nb">str</span><span class="p">(</span><span class="n">adversarial_path</span><span class="p">),</span>
+                <span class="n">map_location</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">accelerator</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
+                <span class="n">weights_only</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span>
+            <span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">loss_fn</span><span class="o">.</span><span class="n">load_state_dict</span><span class="p">(</span><span class="n">state</span><span class="p">,</span> <span class="n">strict</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_log</span><span class="p">(</span><span class="s2">"Loaded discriminator state from checkpoint"</span><span class="p">)</span></div>
 </div>
 
 </pre></div>

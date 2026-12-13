@@ -456,34 +456,11 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># follow that implementation, which itself adapts the JAX reference from Mentzer et al.,</span>
 <span class="c1"># "Finite Scalar Quantization: VQ-VAE Made Simple" (arXiv:2309.15505).</span>
 <span class="c1"># See THIRD_PARTY_NOTICES.md for details.</span>
-<span class="sd">"""Quantization modules for discrete latent representations.</span>
+<span class="sd">"""Quantizers mapping encoder outputs to discrete codes.</span>
 
-<span class="sd">This module implements the quantization layer of VQ-VAE and related architectures.</span>
-<span class="sd">Quantization is the key differentiator between continuous (VAE) and discrete</span>
-<span class="sd">(VQ-VAE, FSQ) tokenizers - it maps continuous encoder outputs to a finite</span>
-<span class="sd">vocabulary of codes.</span>
-
-<span class="sd">The Quantization Problem</span>
-<span class="sd">------------------------</span>
-<span class="sd">Given encoder output z ∈ ℝ^d, find the nearest code in a codebook C = {c₁, ..., cₖ}:</span>
-
-<span class="sd">    q(z) = argmin_{c ∈ C} ||z - c||₂</span>
-
-<span class="sd">This is non-differentiable (argmin has zero gradient), so we use the</span>
-<span class="sd">straight-through estimator (STE) to enable gradient flow during training.</span>
-
-<span class="sd">Available Quantizers</span>
-<span class="sd">--------------------</span>
-<span class="sd">- VectorQuantizer: Classic learned codebook with commitment loss</span>
-<span class="sd">- FSQuantizer: Implicit codebook via bounded scalar quantization</span>
-<span class="sd">- ResidualFSQuantizer: Stacked FSQ for hierarchical refinement</span>
-<span class="sd">- LFQuantizer: Binary codebook with entropy regularization</span>
-
-<span class="sd">Index dtype</span>
-<span class="sd">-----------</span>
-<span class="sd">Output indices use int32 by default (supports vocab up to 2B).</span>
-<span class="sd">For efficient storage, save with int16 (up to 32K codes) using</span>
-<span class="sd">medtokenizers.inference.save_indices().</span>
+<span class="sd">Every quantizer's ``forward`` returns ``(codes, loss, indices)``: ``codes`` has</span>
+<span class="sd">the input's shape (straight-through gradients), ``loss`` is the auxiliary</span>
+<span class="sd">quantization loss (zeros for FSQ) and ``indices`` are int32.</span>
 
 <span class="sd">References:</span>
 <span class="sd">    van den Oord et al. "Neural Discrete Representation Learning" (VQ-VAE)</span>
@@ -493,7 +470,6 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
-<span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Literal</span><span class="p">,</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">overload</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -506,58 +482,29 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">BaseQuantizer</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">entropy</span><span class="p">,</span> <span class="n">jaxtyped_compile_safe</span><span class="p">,</span> <span class="n">round_ste</span>
 
-<span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
-
 
 <div class="viewcode-block" id="ResidualFSQuantizer">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.ResidualFSQuantizer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">ResidualFSQuantizer</span><span class="p">(</span><span class="n">BaseQuantizer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Residual Finite Scalar Quantization - Hierarchical Implicit Codebook.</span>
-
-<span class="sd">    RESFSQ extends FSQ by stacking multiple quantizers in a residual manner,</span>
-<span class="sd">    where each subsequent quantizer encodes the residual error from previous</span>
-<span class="sd">    stages. This enables much larger effective codebook sizes while maintaining</span>
-<span class="sd">    FSQ's simplicity.</span>
-
-<span class="sd">    The Residual Principle</span>
-<span class="sd">    ----------------------</span>
-<span class="sd">    Given input z and N quantizers Q₁, Q₂, ..., Qₙ:</span>
-
-<span class="sd">        r₀ = z                          # Initial residual</span>
-<span class="sd">        z₁ = Q₁(r₀)                     # First quantization</span>
-<span class="sd">        r₁ = r₀ - sg(z₁)                # Residual (stop-gradient)</span>
-<span class="sd">        z₂ = Q₂(r₁)                     # Second quantization</span>
-<span class="sd">        ...</span>
-<span class="sd">        output = z₁ + z₂ + ... + zₙ     # Sum of all quantizations</span>
-
-<span class="sd">    The stop-gradient (sg) on z_i when computing residuals ensures each</span>
-<span class="sd">    quantizer learns to encode what previous ones missed, not to compete.</span>
-
-<span class="sd">    Effective Codebook Size</span>
-<span class="sd">    -----------------------</span>
-<span class="sd">    If each FSQ has K codes, then N stacked quantizers have K^N effective codes.</span>
-<span class="sd">    Example: 3 quantizers with [8,8,8] levels (512 codes each) = 512³ ≈ 134M codes.</span>
-
-<span class="sd">    This exponential scaling is why RESFSQ can match or exceed VQ codebook</span>
-<span class="sd">    expressiveness while retaining FSQ's implicit codebook benefits.</span>
+<span class="w">    </span><span class="sd">"""Residual FSQ: ``num_quantizers`` FSQ stages, each quantizing the residual</span>
+<span class="sd">    left by the previous ones (``r_i = r_{i-1} - sg(q_i)``); the output is the sum.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        levels: Quantization levels per dimension for each FSQ layer.</span>
-<span class="sd">                Example: [8, 8, 8] gives 512 codes per quantizer.</span>
-<span class="sd">        num_quantizers: Number of residual quantization stages.</span>
-<span class="sd">        embedding_dim: Input/output channel dimension. If different from</span>
-<span class="sd">                      len(levels), linear projections are added.</span>
+<span class="sd">        levels: FSQ levels shared by every stage, e.g. ``[8, 8, 8]`` (512 codes).</span>
+<span class="sd">        num_quantizers: Number of residual stages.</span>
+<span class="sd">        embedding_dim: Channel dimension; linear projections are added when it</span>
+<span class="sd">            differs from ``len(levels)``.</span>
+<span class="sd">        share_projections: Use one projection pair for all stages instead of</span>
+<span class="sd">            one per stage.</span>
+
+<span class="sd">    Indices have shape ``(B, num_quantizers, *spatial)``; each entry indexes</span>
+<span class="sd">    one stage's codebook. ``get_codebook_size`` returns the joint size K**N.</span>
 
 <span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; # 512^4 ≈ 68 billion effective codes</span>
-<span class="sd">        &gt;&gt;&gt; resfsq = ResidualFSQuantizer(</span>
-<span class="sd">        ...     levels=[8, 8, 8],</span>
-<span class="sd">        ...     num_quantizers=4,</span>
-<span class="sd">        ...     embedding_dim=256</span>
-<span class="sd">        ... )</span>
-<span class="sd">        &gt;&gt;&gt; z = torch.randn(2, 256, 16, 16, 16)</span>
-<span class="sd">        &gt;&gt;&gt; indices, codes, loss = resfsq(z)</span>
-<span class="sd">        &gt;&gt;&gt; indices.shape  # (2, 4, 16, 16, 16) - one index per quantizer</span>
+<span class="sd">        &gt;&gt;&gt; resfsq = ResidualFSQuantizer(levels=[8, 8, 8], num_quantizers=4, embedding_dim=256)</span>
+<span class="sd">        &gt;&gt;&gt; codes, loss, indices = resfsq(torch.randn(2, 256, 16, 16, 16))</span>
+<span class="sd">        &gt;&gt;&gt; indices.shape</span>
+<span class="sd">        torch.Size([2, 4, 16, 16, 16])</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="ResidualFSQuantizer.__init__">
@@ -613,36 +560,10 @@ window.runMermaid = runMermaid;</script>
         <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch *spatial"</span><span class="p">],</span>
         <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch num_quantizers *spatial"</span><span class="p">],</span>
     <span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Apply residual quantization through all layers.</span>
-
-<span class="sd">        AMP Precision Guards</span>
-<span class="sd">        --------------------</span>
-<span class="sd">        With many quantizers (e.g., 8+), repeated accumulation in float16 can:</span>
-<span class="sd">        1. Accumulate rounding errors in the residual</span>
-<span class="sd">        2. Overflow in quantized_out sum</span>
-
-<span class="sd">        We compute residuals and accumulation in float32 to prevent these issues,</span>
-<span class="sd">        then cast back to the input dtype at the end.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor from encoder, shape (B, C, ...) where ... is spatial dims</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            quantized: Sum of all quantized outputs, shape (B, C, ...)</span>
-<span class="sd">            loss: Accumulated loss (always zero for FSQ, kept for API consistency)</span>
-<span class="sd">            indices: Stacked quantization indices, shape (B, num_quantizers, ...)</span>
-
-<span class="sd">        Note:</span>
-<span class="sd">            Return order is (codes, loss, indices) for consistency with</span>
-<span class="sd">            VectorQuantizer, LFQuantizer, and FSQuantizer.</span>
-<span class="sd">        """</span>
-        <span class="c1"># Compute residuals and accumulation in float32 for precision</span>
-        <span class="c1"># This prevents overflow/underflow with many quantizers under AMP</span>
+<span class="w">        </span><span class="sd">"""Quantize ``x`` through all stages; residuals are accumulated in float32."""</span>
         <span class="n">residual</span> <span class="o">=</span> <span class="n">x</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
 
-        <span class="c1"># Apply shared input projection if enabled</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">share_projections</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">shared_project_in</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="c1"># Project once: (B, C, *spatial) -&gt; (B, codebook_dim, *spatial)</span>
             <span class="n">residual</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">residual</span><span class="p">,</span> <span class="s2">"b c ... -&gt; b ... c"</span><span class="p">)</span>
             <span class="n">residual</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">shared_project_in</span><span class="p">(</span><span class="n">residual</span><span class="p">)</span>
             <span class="n">residual</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">residual</span><span class="p">,</span> <span class="s2">"b ... c -&gt; b c ..."</span><span class="p">)</span>
@@ -723,66 +644,27 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="FSQuantizer">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.FSQuantizer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">FSQuantizer</span><span class="p">(</span><span class="n">BaseQuantizer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Finite Scalar Quantization - Implicit Codebook via Bounded Rounding.</span>
+<span class="w">    </span><span class="sd">"""Finite Scalar Quantization (Mentzer et al., 2023, arXiv:2309.15505).</span>
 
-<span class="sd">    FSQ represents a paradigm shift from traditional vector quantization:</span>
-<span class="sd">    instead of learning an explicit codebook of embedding vectors, FSQ</span>
-<span class="sd">    implicitly defines the codebook as the Cartesian product of scalar</span>
-<span class="sd">    quantization levels.</span>
-
-<span class="sd">    The Mathematical Foundation</span>
-<span class="sd">    ---------------------------</span>
-<span class="sd">    For a d-dimensional latent space with levels L = [L₁, L₂, ..., L_d],</span>
-<span class="sd">    the implicit codebook has exactly ∏Lᵢ entries. Each entry is defined</span>
-<span class="sd">    by its integer coordinates within the level bounds:</span>
-
-<span class="sd">        code(i₁, i₂, ..., i_d) = [2i₁/(L₁-1) - 1, ..., 2i_d/(L_d-1) - 1]</span>
-
-<span class="sd">    This means the codebook is known a priori, never needs gradient updates,</span>
-<span class="sd">    and can be arbitrarily large without increasing parameter count.</span>
-
-<span class="sd">    Why FSQ Over VQ?</span>
-<span class="sd">    ----------------</span>
-<span class="sd">    1. **No codebook collapse**: Every code is equally accessible by design</span>
-<span class="sd">    2. **Simpler training**: No auxiliary losses (commitment, entropy)</span>
-<span class="sd">    3. **Deterministic encoding**: Same input always maps to same code</span>
-<span class="sd">    4. **Memory efficiency**: Implicit codebook uses O(d) parameters, not O(K×d)</span>
-
-<span class="sd">    The Trade-off</span>
-<span class="sd">    -------------</span>
-<span class="sd">    FSQ trades codebook expressiveness for stability. Each dimension is</span>
-<span class="sd">    quantized independently, losing the ability to learn correlated</span>
-<span class="sd">    quantization boundaries. For most tokenization tasks, this is acceptable.</span>
-
-<span class="sd">    AMP Stability (Critical)</span>
-<span class="sd">    ------------------------</span>
-<span class="sd">    The bound() function uses tanh for soft clamping. Under float16 AMP:</span>
-<span class="sd">    - atanh() is undefined at ``|x| &gt;= 1``, causing NaN</span>
-<span class="sd">    - tanh() saturates at extremes, causing vanishing gradients</span>
-
-<span class="sd">    This implementation uses float32 intermediate computation and careful</span>
-<span class="sd">    clamping to prevent these failure modes.</span>
+<span class="sd">    Each of ``len(levels)`` channels is bounded with tanh and rounded to one of</span>
+<span class="sd">    ``levels[i]`` values; the implicit codebook is the Cartesian product, so</span>
+<span class="sd">    there is no learned codebook and no auxiliary loss (``loss`` is zeros).</span>
+<span class="sd">    Bounding runs in float32 with autocast disabled.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        levels: List of integers specifying quantization levels per dimension.</span>
-<span class="sd">                Example: [8, 8, 8, 8] gives 4096 implicit codes.</span>
-<span class="sd">        embedding_dim: Input/output channel dimension. If different from</span>
-<span class="sd">                      len(levels), linear projections are automatically added.</span>
-<span class="sd">        num_codebooks: For multi-codebook FSQ (rarely needed). Default: 1.</span>
-<span class="sd">        scale: Optional output scaling factor.</span>
+<span class="sd">        levels: Number of levels per code channel, each &gt;= 2, e.g.</span>
+<span class="sd">            ``[8, 5, 5, 5]`` (1000 codes).</span>
+<span class="sd">        embedding_dim: Input/output channels; linear projections to and from</span>
+<span class="sd">            ``len(levels)`` are added when it differs.</span>
+<span class="sd">        num_codebooks, keep_num_codebooks_dim: Only the defaults (1 / ``None``)</span>
+<span class="sd">            are supported; other values raise ``ValueError``.</span>
+<span class="sd">        scale: Unused.</span>
 
 <span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; # 4096-code FSQ for 256-dim latents</span>
 <span class="sd">        &gt;&gt;&gt; fsq = FSQuantizer(levels=[8, 8, 8, 8], embedding_dim=256)</span>
-<span class="sd">        &gt;&gt;&gt; z = torch.randn(2, 256, 16, 16, 16)  # (B, C, H, W, D)</span>
-<span class="sd">        &gt;&gt;&gt; indices, codes, loss = fsq(z)</span>
-<span class="sd">        &gt;&gt;&gt; # indices: (B, H, W, D) - integer codes</span>
-<span class="sd">        &gt;&gt;&gt; # codes: (B, C, H, W, D) - quantized latents</span>
-<span class="sd">        &gt;&gt;&gt; # loss: dummy zero tensor (FSQ has no auxiliary loss)</span>
-
-<span class="sd">    References:</span>
-<span class="sd">        Mentzer et al. "Finite Scalar Quantization: VQ-VAE Made Simple"</span>
-<span class="sd">        https://arxiv.org/abs/2309.15505</span>
+<span class="sd">        &gt;&gt;&gt; codes, loss, indices = fsq(torch.randn(2, 256, 16, 16, 16))</span>
+<span class="sd">        &gt;&gt;&gt; indices.shape</span>
+<span class="sd">        torch.Size([2, 16, 16, 16])</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="FSQuantizer.__init__">
@@ -797,79 +679,62 @@ window.runMermaid = runMermaid;</script>
         <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
+        <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">level</span> <span class="o">&lt;</span> <span class="mi">2</span> <span class="k">for</span> <span class="n">level</span> <span class="ow">in</span> <span class="n">levels</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"FSQ levels must all be &gt;= 2, got </span><span class="si">{</span><span class="n">levels</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">num_codebooks</span> <span class="o">!=</span> <span class="mi">1</span> <span class="ow">or</span> <span class="n">keep_num_codebooks_dim</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"FSQuantizer supports only num_codebooks=1 without a kept codebook "</span>
+                <span class="s2">"dimension; use ResidualFSQuantizer for multiple stages."</span>
+            <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
 
-        <span class="c1"># Register levels and basis as buffers for device/dtype handling</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"_levels"</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">levels</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">))</span>
+        <span class="c1"># Mixed-radix basis for flattening per-channel levels into one index.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span>
             <span class="s2">"_basis"</span><span class="p">,</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">cumprod</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">+</span> <span class="n">levels</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">],</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">),</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">),</span>
         <span class="p">)</span>
-        <span class="c1"># Pre-compute half_width as float buffer for quantization</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span>
             <span class="s2">"_half_width"</span><span class="p">,</span>
             <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">tensor</span><span class="p">(</span><span class="n">levels</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span> <span class="o">//</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">(),</span>
         <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">scale</span> <span class="o">=</span> <span class="n">scale</span>
-
-        <span class="n">codebook_dim</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">levels</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span> <span class="o">=</span> <span class="n">codebook_dim</span>
-        <span class="n">effective_codebook_dim</span> <span class="o">=</span> <span class="n">codebook_dim</span> <span class="o">*</span> <span class="n">num_codebooks</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span> <span class="o">=</span> <span class="n">num_codebooks</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">effective_codebook_dim</span> <span class="o">=</span> <span class="n">effective_codebook_dim</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">keep_num_codebooks_dim</span> <span class="o">=</span> <span class="kc">False</span>
 
-        <span class="n">keep_num_codebooks_dim</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">keep_num_codebooks_dim</span>
-            <span class="k">if</span> <span class="n">keep_num_codebooks_dim</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-            <span class="k">else</span> <span class="n">num_codebooks</span> <span class="o">&gt;</span> <span class="mi">1</span>
-        <span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">keep_num_codebooks_dim</span> <span class="o">=</span> <span class="n">keep_num_codebooks_dim</span>
-
+        <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">levels</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">effective_codebook_dim</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">embedding_dim</span> <span class="k">if</span> <span class="n">embedding_dim</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="nb">len</span><span class="p">(</span><span class="n">levels</span><span class="p">)</span> <span class="o">*</span> <span class="n">num_codebooks</span>
+            <span class="n">embedding_dim</span> <span class="k">if</span> <span class="n">embedding_dim</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span>
         <span class="p">)</span>
 
-        <span class="c1"># Add projection layers if dimensions don't match</span>
-        <span class="n">has_projections</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span> <span class="o">!=</span> <span class="n">effective_codebook_dim</span>
+        <span class="n">has_projections</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">project_in</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="p">,</span> <span class="n">effective_codebook_dim</span><span class="p">)</span>
+            <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">has_projections</span>
             <span class="k">else</span> <span class="n">nn</span><span class="o">.</span><span class="n">Identity</span><span class="p">()</span>
         <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">project_out</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="n">effective_codebook_dim</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="p">)</span>
+            <span class="n">nn</span><span class="o">.</span><span class="n">Linear</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="p">)</span>
             <span class="k">if</span> <span class="n">has_projections</span>
             <span class="k">else</span> <span class="n">nn</span><span class="o">.</span><span class="n">Identity</span><span class="p">()</span>
         <span class="p">)</span>
 
-        <span class="c1"># Compute codebook size (can be large, use int64)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_levels</span><span class="o">.</span><span class="n">prod</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
-
-        <span class="c1"># Lazy codebook generation - don't precompute for large codebooks</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_cached_implicit_codebook</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span></div>
+        <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_levels</span><span class="o">.</span><span class="n">prod</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span></div>
 
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">implicit_codebook</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Lazily compute and cache implicit codebook on first access.</span>
-
-<span class="sd">        For large codebook sizes (&gt;100K), this avoids allocating memory</span>
-<span class="sd">        until actually needed.</span>
-<span class="sd">        """</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cached_implicit_codebook</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
-                <span class="n">indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_levels</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
-                <span class="p">)</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_cached_implicit_codebook</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">indices_to_codes</span><span class="p">(</span>
-                    <span class="n">indices</span><span class="p">,</span> <span class="n">project_out</span><span class="o">=</span><span class="kc">False</span>
-                <span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cached_implicit_codebook</span>
+<span class="w">        </span><span class="sd">"""All ``codebook_size`` codes, shape ``(codebook_size, len(levels))``."""</span>
+        <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
+            <span class="n">indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_levels</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
+            <span class="p">)</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">indices_to_codes</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="n">project_out</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
 
 <div class="viewcode-block" id="FSQuantizer.get_codebook_size">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.FSQuantizer.get_codebook_size">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">get_codebook_size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Return total number of codes in implicit codebook."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span></div>
 
 
@@ -878,62 +743,18 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">bound</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">z</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">],</span> <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-3</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Softly bound input values to quantization level range.</span>
+<span class="w">        </span><span class="sd">"""Squash ``z`` with tanh into the rounding range of each channel.</span>
 
-<span class="sd">        Uses tanh for smooth, differentiable bounding that allows gradients</span>
-<span class="sd">        to flow while ensuring outputs stay within valid quantization range.</span>
-
-<span class="sd">        AMP Safety</span>
-<span class="sd">        ----------</span>
-<span class="sd">        This function is carefully implemented to avoid numerical issues</span>
-<span class="sd">        under float16 automatic mixed precision:</span>
-
-<span class="sd">        1. Explicit autocast disable to guarantee float32 computation</span>
-<span class="sd">        2. atanh input clamped to (-1, 1) to prevent domain errors</span>
-<span class="sd">        3. tanh input clamped to prevent saturation and vanishing gradients</span>
-
-<span class="sd">        The autocast disable is CRITICAL: even though we call .float(), PyTorch's</span>
-<span class="sd">        autocast can still affect intermediate operations. The explicit disable</span>
-<span class="sd">        ensures all ops (atanh, tanh, etc.) run in float32.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            z: Unbounded input values</span>
-<span class="sd">            eps: Small margin to prevent exact boundary values</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Bounded values in range suitable for quantization</span>
+<span class="sd">        Even level counts are shifted by half a step so that rounding yields</span>
+<span class="sd">        exactly ``levels[i]`` values. Computed in float32 with autocast off.</span>
 <span class="sd">        """</span>
-        <span class="c1"># CRITICAL: Explicitly disable autocast to guarantee float32 computation.</span>
-        <span class="c1"># This prevents subtle AMP bugs where intermediate ops still use float16.</span>
         <span class="n">device_type</span> <span class="o">=</span> <span class="s2">"cuda"</span> <span class="k">if</span> <span class="n">z</span><span class="o">.</span><span class="n">is_cuda</span> <span class="k">else</span> <span class="s2">"cpu"</span>
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">amp</span><span class="o">.</span><span class="n">autocast</span><span class="p">(</span><span class="n">device_type</span><span class="p">,</span> <span class="n">enabled</span><span class="o">=</span><span class="kc">False</span><span class="p">):</span>
             <span class="n">z_f32</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
-            <span class="n">levels_f32</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_levels</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
-
-            <span class="n">half_l</span> <span class="o">=</span> <span class="p">(</span><span class="n">levels_f32</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">eps</span><span class="p">)</span> <span class="o">/</span> <span class="mi">2</span>
+            <span class="n">half_l</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_levels</span><span class="o">.</span><span class="n">float</span><span class="p">()</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">*</span> <span class="p">(</span><span class="mi">1</span> <span class="o">+</span> <span class="n">eps</span><span class="p">)</span> <span class="o">/</span> <span class="mi">2</span>
             <span class="n">offset</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_levels</span> <span class="o">%</span> <span class="mi">2</span> <span class="o">==</span> <span class="mi">0</span><span class="p">,</span> <span class="mf">0.5</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
-
-            <span class="c1"># Clamp ratio to prevent atanh domain errors (|x| must be &lt; 1)</span>
-            <span class="n">ratio</span> <span class="o">=</span> <span class="p">(</span><span class="n">offset</span> <span class="o">/</span> <span class="n">half_l</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="o">-</span><span class="mf">0.9999</span><span class="p">,</span> <span class="mf">0.9999</span><span class="p">)</span>
-            <span class="n">shift</span> <span class="o">=</span> <span class="n">ratio</span><span class="o">.</span><span class="n">atanh</span><span class="p">()</span>
-
-            <span class="c1"># Replace any NaN unconditionally (avoids data-dependent branch for torch.compile)</span>
-            <span class="c1"># The nan_to_num is a no-op if there are no NaNs</span>
-            <span class="n">shift</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">nan_to_num</span><span class="p">(</span><span class="n">shift</span><span class="p">,</span> <span class="n">nan</span><span class="o">=</span><span class="mf">0.0</span><span class="p">)</span>
-
-            <span class="c1"># Log warning outside of compile for debugging (data-dependent, so guard it)</span>
-            <span class="k">if</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">compiler</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">():</span>
-                <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">isnan</span><span class="p">(</span><span class="n">ratio</span><span class="o">.</span><span class="n">atanh</span><span class="p">())</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
-                    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
-                        <span class="s2">"FSQuantizer.bound(): NaN detected in atanh output despite clamping. "</span>
-                        <span class="s2">"This may indicate numerical instability. Replacing NaN with 0.0. "</span>
-                        <span class="s2">"Input stats: min=</span><span class="si">%.4f</span><span class="s2">, max=</span><span class="si">%.4f</span><span class="s2">, has_nan=</span><span class="si">%s</span><span class="s2">"</span><span class="p">,</span>
-                        <span class="n">z_f32</span><span class="o">.</span><span class="n">min</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">(),</span>
-                        <span class="n">z_f32</span><span class="o">.</span><span class="n">max</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">(),</span>
-                        <span class="n">torch</span><span class="o">.</span><span class="n">isnan</span><span class="p">(</span><span class="n">z_f32</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">(),</span>
-                    <span class="p">)</span>
-
-            <span class="c1"># Clamp tanh input to prevent saturation (tanh(±6) ≈ ±1)</span>
+            <span class="c1"># offset / half_l &lt; 1 for every level &gt;= 2, so atanh is finite.</span>
+            <span class="n">shift</span> <span class="o">=</span> <span class="p">(</span><span class="n">offset</span> <span class="o">/</span> <span class="n">half_l</span><span class="p">)</span><span class="o">.</span><span class="n">atanh</span><span class="p">()</span>
             <span class="n">bounded_input</span> <span class="o">=</span> <span class="p">(</span><span class="n">z_f32</span> <span class="o">+</span> <span class="n">shift</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="o">-</span><span class="mf">6.0</span><span class="p">,</span> <span class="mf">6.0</span><span class="p">)</span>
             <span class="n">result</span> <span class="o">=</span> <span class="n">bounded_input</span><span class="o">.</span><span class="n">tanh</span><span class="p">()</span> <span class="o">*</span> <span class="n">half_l</span> <span class="o">-</span> <span class="n">offset</span>
 
@@ -945,17 +766,7 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">quantize</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">z</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Quantize bounded values to discrete levels.</span>
-
-<span class="sd">        Applies rounding with straight-through estimator (STE) for</span>
-<span class="sd">        gradient flow, then normalizes to [-1, 1] range.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            z: Input values (should be bounded first)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Quantized values normalized to approximately [-1, 1]</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Bound, round (straight-through) and rescale to roughly [-1, 1]."""</span>
         <span class="n">quantized</span> <span class="o">=</span> <span class="n">round_ste</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">bound</span><span class="p">(</span><span class="n">z</span><span class="p">))</span>
         <span class="k">return</span> <span class="n">quantized</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">_half_width</span></div>
 
@@ -963,13 +774,11 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">_scale_and_shift</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">zhat_normalized</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Convert normalized codes to integer indices for codebook lookup."""</span>
         <span class="k">return</span> <span class="p">(</span><span class="n">zhat_normalized</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">_half_width</span><span class="p">)</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">_half_width</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_scale_and_shift_inverse</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">zhat</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Convert integer indices back to normalized codes."""</span>
         <span class="k">return</span> <span class="p">(</span><span class="n">zhat</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">_half_width</span><span class="p">)</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">_half_width</span>
 
 <div class="viewcode-block" id="FSQuantizer.codes_to_indices">
@@ -977,20 +786,8 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">codes_to_indices</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">zhat</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch codebook_dim"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Convert quantized codes to flat codebook indices.</span>
-
-<span class="sd">        Maps multi-dimensional code coordinates to a single integer index</span>
-<span class="sd">        using mixed-radix encoding: idx = Σ (z_i * basis_i)</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            zhat: Quantized code coordinates</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Single integer index per code</span>
-<span class="sd">        """</span>
-        <span class="n">zhat_shifted</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_scale_and_shift</span><span class="p">(</span><span class="n">zhat</span><span class="p">)</span>
-        <span class="c1"># Use int64 arithmetic to prevent precision loss for large codebooks</span>
-        <span class="n">zhat_int</span> <span class="o">=</span> <span class="n">zhat_shifted</span><span class="o">.</span><span class="n">round</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
+<span class="w">        </span><span class="sd">"""Map quantized codes (output of :meth:`quantize`) to flat int32 indices."""</span>
+        <span class="n">zhat_int</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_scale_and_shift</span><span class="p">(</span><span class="n">zhat</span><span class="p">)</span><span class="o">.</span><span class="n">round</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
         <span class="k">return</span> <span class="p">(</span><span class="n">zhat_int</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">_basis</span><span class="p">)</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span></div>
 
 
@@ -1009,29 +806,13 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">indices_to_codes</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">indices</span><span class="p">:</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch"</span><span class="p">],</span> <span class="n">project_out</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch channels"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Convert flat indices back to continuous codes.</span>
-
-<span class="sd">        Inverse of codes_to_indices: extracts multi-dimensional code</span>
-<span class="sd">        coordinates from flat index using modular arithmetic.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            indices: Flat codebook indices</span>
-<span class="sd">            project_out: Whether to apply output projection (for embedding_dim != codebook_dim)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Continuous code values, optionally projected to embedding_dim</span>
-<span class="sd">        """</span>
-        <span class="n">indices</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="s2">"... -&gt; ... 1"</span><span class="p">)</span>
-        <span class="c1"># Use int64 throughout to prevent overflow for large codebooks</span>
+<span class="w">        </span><span class="sd">"""Inverse of :meth:`codes_to_indices`. Returns channels-last codes,</span>
+<span class="sd">        projected to ``embedding_dim`` unless ``project_out=False``."""</span>
+        <span class="n">indices</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="s2">"... -&gt; ... 1"</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
         <span class="n">codes_non_centered</span> <span class="o">=</span> <span class="p">(</span><span class="n">indices</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">_basis</span><span class="p">)</span> <span class="o">%</span> <span class="bp">self</span><span class="o">.</span><span class="n">_levels</span>
         <span class="n">codes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_scale_and_shift_inverse</span><span class="p">(</span><span class="n">codes_non_centered</span><span class="o">.</span><span class="n">float</span><span class="p">())</span>
-
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">keep_num_codebooks_dim</span><span class="p">:</span>
-            <span class="n">codes</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">codes</span><span class="p">,</span> <span class="s2">"... c d -&gt; ... (c d)"</span><span class="p">)</span>
-
         <span class="k">if</span> <span class="n">project_out</span><span class="p">:</span>
             <span class="n">codes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">project_out</span><span class="p">(</span><span class="n">codes</span><span class="p">)</span>
-
         <span class="k">return</span> <span class="n">codes</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span></div>
 
 
@@ -1045,75 +826,29 @@ window.runMermaid = runMermaid;</script>
         <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch 1 *spatial"</span><span class="p">],</span>
         <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch *spatial"</span><span class="p">],</span>
     <span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Quantize encoder output to discrete codes.</span>
+<span class="w">        </span><span class="sd">"""Quantize a ``(B, C, H, W)`` or ``(B, C, H, W, D)`` tensor.</span>
 
-<span class="sd">        Args:</span>
-<span class="sd">            z: Encoder output, shape (B, C, H, W) for 2D or (B, C, H, W, D) for 3D</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            out: Quantized output, same shape as input</span>
-<span class="sd">            loss: Dummy zero loss (FSQ has no auxiliary loss)</span>
-<span class="sd">            indices: Codebook indices, shape (B, H, W) or (B, H, W, D)</span>
-
-<span class="sd">        Note:</span>
-<span class="sd">            Return order is (codes, loss, indices) for consistency with</span>
-<span class="sd">            VectorQuantizer and LFQuantizer.</span>
+<span class="sd">        Returns ``(codes, zero_loss, indices)`` with ``zero_loss`` of shape</span>
+<span class="sd">        ``(B, 1, *spatial)`` and ``indices`` of shape ``(B, *spatial)``.</span>
 <span class="sd">        """</span>
-        <span class="c1"># Detect dimensionality from input shape</span>
-        <span class="n">ndim</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">ndim</span> <span class="o">==</span> <span class="mi">4</span><span class="p">:</span>
-            <span class="n">dim</span> <span class="o">=</span> <span class="mi">2</span>
-            <span class="n">b</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">h</span><span class="p">,</span> <span class="n">w</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">shape</span>
-            <span class="k">assert</span> <span class="n">c</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="p">,</span> <span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"Input channels </span><span class="si">{</span><span class="n">c</span><span class="si">}</span><span class="s2"> must match embedding_dim </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="si">}</span><span class="s2">"</span>
+        <span class="k">if</span> <span class="n">z</span><span class="o">.</span><span class="n">ndim</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="mi">4</span><span class="p">,</span> <span class="mi">5</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Expected 4D or 5D input, got </span><span class="si">{</span><span class="n">z</span><span class="o">.</span><span class="n">ndim</span><span class="si">}</span><span class="s2">D"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span> <span class="o">!=</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Input channels </span><span class="si">{</span><span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span><span class="si">}</span><span class="s2"> must match embedding_dim </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="si">}</span><span class="s2">"</span>
             <span class="p">)</span>
-            <span class="n">z_flat</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b c h w -&gt; b (h w) c"</span><span class="p">)</span>
-            <span class="n">spatial_shape</span> <span class="o">=</span> <span class="p">(</span><span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="n">ndim</span> <span class="o">==</span> <span class="mi">5</span><span class="p">:</span>
-            <span class="n">dim</span> <span class="o">=</span> <span class="mi">3</span>
-            <span class="n">b</span><span class="p">,</span> <span class="n">c</span><span class="p">,</span> <span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="p">,</span> <span class="n">d</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">shape</span>
-            <span class="k">assert</span> <span class="n">c</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="p">,</span> <span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"Input channels </span><span class="si">{</span><span class="n">c</span><span class="si">}</span><span class="s2"> must match embedding_dim </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding_dim</span><span class="si">}</span><span class="s2">"</span>
-            <span class="p">)</span>
-            <span class="n">z_flat</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b c h w d -&gt; b (h w d) c"</span><span class="p">)</span>
-            <span class="n">spatial_shape</span> <span class="o">=</span> <span class="p">(</span><span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="p">,</span> <span class="n">d</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Expected 4D or 5D input, got </span><span class="si">{</span><span class="n">ndim</span><span class="si">}</span><span class="s2">D"</span><span class="p">)</span>
 
-        <span class="c1"># Project to codebook dimension if needed</span>
-        <span class="n">z_proj</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">project_in</span><span class="p">(</span><span class="n">z_flat</span><span class="p">)</span>
-        <span class="n">z_proj</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z_proj</span><span class="p">,</span> <span class="s2">"b n (c d) -&gt; b n c d"</span><span class="p">,</span> <span class="n">c</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span><span class="p">)</span>
-
-        <span class="c1"># Quantize</span>
-        <span class="n">codes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">quantize</span><span class="p">(</span><span class="n">z_proj</span><span class="p">)</span>
+        <span class="n">z_flat</span><span class="p">,</span> <span class="n">ps</span> <span class="o">=</span> <span class="n">pack</span><span class="p">([</span><span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b c ... -&gt; b ... c"</span><span class="p">)],</span> <span class="s2">"b * c"</span><span class="p">)</span>
+        <span class="n">codes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">quantize</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">project_in</span><span class="p">(</span><span class="n">z_flat</span><span class="p">))</span>
         <span class="n">indices</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">codes_to_indices</span><span class="p">(</span><span class="n">codes</span><span class="p">)</span>
-
-        <span class="c1"># Project back to embedding dimension</span>
-        <span class="n">codes</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">codes</span><span class="p">,</span> <span class="s2">"b n c d -&gt; b n (c d)"</span><span class="p">)</span>
         <span class="n">out</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">project_out</span><span class="p">(</span><span class="n">codes</span><span class="p">)</span>
 
-        <span class="c1"># Reshape to spatial dimensions</span>
-        <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-            <span class="n">out</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">out</span><span class="p">,</span> <span class="s2">"b (h w) c -&gt; b c h w"</span><span class="p">,</span> <span class="n">h</span><span class="o">=</span><span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="o">=</span><span class="n">w</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">out</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">out</span><span class="p">,</span> <span class="s2">"b (h w d) c -&gt; b c h w d"</span><span class="p">,</span> <span class="n">h</span><span class="o">=</span><span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="o">=</span><span class="n">w</span><span class="p">,</span> <span class="n">d</span><span class="o">=</span><span class="n">d</span><span class="p">)</span>
-
-        <span class="c1"># Remove codebook dimension from indices if single codebook</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">keep_num_codebooks_dim</span><span class="p">:</span>
-            <span class="n">indices</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="s2">"... 1 -&gt; ..."</span><span class="p">)</span>
-
-        <span class="c1"># Reshape indices to spatial dimensions</span>
-        <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-            <span class="n">indices</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="s2">"b (h w) -&gt; b h w"</span><span class="p">,</span> <span class="n">h</span><span class="o">=</span><span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="o">=</span><span class="n">w</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">indices</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="s2">"b (h w d) -&gt; b h w d"</span><span class="p">,</span> <span class="n">h</span><span class="o">=</span><span class="n">h</span><span class="p">,</span> <span class="n">w</span><span class="o">=</span><span class="n">w</span><span class="p">,</span> <span class="n">d</span><span class="o">=</span><span class="n">d</span><span class="p">)</span>
-
-        <span class="c1"># Dummy loss (FSQ has no auxiliary loss, but API expects one)</span>
-        <span class="n">loss_shape</span> <span class="o">=</span> <span class="p">[</span><span class="n">b</span><span class="p">,</span> <span class="mi">1</span><span class="p">]</span> <span class="o">+</span> <span class="nb">list</span><span class="p">(</span><span class="n">spatial_shape</span><span class="p">)</span>
-        <span class="n">dummy_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">loss_shape</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">z</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">z</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
-
-        <span class="c1"># Return order: (codes, loss, indices) for consistency with VQ/LFQ</span>
-        <span class="k">return</span> <span class="n">out</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="n">dummy_loss</span><span class="p">,</span> <span class="n">indices</span></div>
+        <span class="n">out</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">unpack</span><span class="p">(</span><span class="n">out</span><span class="p">,</span> <span class="n">ps</span><span class="p">,</span> <span class="s2">"b * c"</span><span class="p">)[</span><span class="mi">0</span><span class="p">],</span> <span class="s2">"b ... c -&gt; b c ..."</span><span class="p">)</span>
+        <span class="n">indices</span> <span class="o">=</span> <span class="n">unpack</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="n">ps</span><span class="p">,</span> <span class="s2">"b *"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
+        <span class="n">zero_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
+            <span class="p">(</span><span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">2</span><span class="p">:]),</span> <span class="n">device</span><span class="o">=</span><span class="n">z</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">z</span><span class="o">.</span><span class="n">dtype</span>
+        <span class="p">)</span>
+        <span class="k">return</span> <span class="n">out</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="n">zero_loss</span><span class="p">,</span> <span class="n">indices</span></div>
 </div>
 
 
@@ -1121,68 +856,25 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="VectorQuantizer">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.VectorQuantizer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">VectorQuantizer</span><span class="p">(</span><span class="n">BaseQuantizer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Vector Quantization with Learnable Codebook.</span>
+<span class="w">    </span><span class="sd">"""Vector quantization with a learned codebook (van den Oord et al., 2017).</span>
 
-<span class="sd">    The classic VQ-VAE quantization layer that learns an explicit codebook</span>
-<span class="sd">    of K embedding vectors. Each encoder output is mapped to its nearest</span>
-<span class="sd">    codebook entry, enabling discrete latent representations.</span>
-
-<span class="sd">    The VQ Objective</span>
-<span class="sd">    ----------------</span>
-<span class="sd">    Given encoder output z and codebook {e₁, ..., eₖ}, find nearest code:</span>
-
-<span class="sd">        q(z) = eₖ where k = argmin_i ||z - eᵢ||₂</span>
-
-<span class="sd">    Since argmin is non-differentiable, we use the straight-through estimator:</span>
-<span class="sd">    - Forward: output = nearest codebook entry</span>
-<span class="sd">    - Backward: gradient flows directly to encoder (as if output = z)</span>
-
-<span class="sd">    Loss Components</span>
-<span class="sd">    ---------------</span>
-<span class="sd">    1. **Codebook loss**: ||sg[z] - e||₂² - moves codes toward encoder outputs</span>
-<span class="sd">    2. **Commitment loss**: ||z - sg[e]||₂² - moves encoder toward codes</span>
-
-<span class="sd">    The β hyperparameter balances these: L = L_codebook + β * L_commitment</span>
-
-<span class="sd">    Codebook Collapse Prevention</span>
-<span class="sd">    ----------------------------</span>
-<span class="sd">    A common failure mode where only a few codes are ever selected. Signs:</span>
-<span class="sd">    - Low codebook utilization (perplexity &lt;&lt; K)</span>
-<span class="sd">    - Some embeddings never update</span>
-
-<span class="sd">    This implementation provides two mitigations:</span>
-
-<span class="sd">    1. **EMA codebook updates** (use_ema=True): Instead of gradient-based updates,</span>
-<span class="sd">       the codebook is updated via exponential moving average of encoder outputs.</span>
-<span class="sd">       This is more stable and often leads to better codebook utilization.</span>
-
-<span class="sd">    2. **Dead code reset** (reset_unused_codes=True): Codes that haven't been</span>
-<span class="sd">       used in `dead_code_threshold` batches are re-initialized to random</span>
-<span class="sd">       encoder outputs, keeping the full codebook active.</span>
+<span class="sd">    Each vector is replaced by its nearest codebook entry (straight-through</span>
+<span class="sd">    gradients). The loss is ``codebook + beta * commitment``, or only</span>
+<span class="sd">    ``beta * commitment`` when ``use_ema=True`` (the codebook is then updated as</span>
+<span class="sd">    an exponential moving average of assigned encoder outputs, not by gradients).</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        num_embeddings: Codebook size (K). Larger = more expressive but harder to train.</span>
-<span class="sd">        embedding_dim: Dimension of each embedding vector.</span>
-<span class="sd">        dim: Spatial dimension (1, 2, or 3). Auto-detected if None.</span>
-<span class="sd">        beta: Commitment loss weight. Default 0.25.</span>
-<span class="sd">        sane_index_shape: If True, return indices without trailing dimension.</span>
-<span class="sd">        use_norm: If True, normalize embeddings (cosine similarity matching).</span>
-<span class="sd">        use_ema: If True, use EMA codebook updates instead of gradients. Default False.</span>
-<span class="sd">        ema_decay: EMA decay rate. Higher = slower updates. Default 0.99.</span>
-<span class="sd">        reset_unused_codes: If True, reset codes that haven't been used. Default False.</span>
-<span class="sd">        dead_code_threshold: Number of batches before a code is considered dead. Default 100.</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; vq = VectorQuantizer(num_embeddings=1024, embedding_dim=256, use_ema=True)</span>
-<span class="sd">        &gt;&gt;&gt; z = torch.randn(2, 256, 16, 16, 16)  # Encoder output</span>
-<span class="sd">        &gt;&gt;&gt; z_q, loss, indices = vq(z)</span>
-<span class="sd">        &gt;&gt;&gt; # z_q: quantized output, same shape as z</span>
-<span class="sd">        &gt;&gt;&gt; # loss: codebook + commitment loss</span>
-<span class="sd">        &gt;&gt;&gt; # indices: (2, 16, 16, 16) - which code was selected</span>
-
-<span class="sd">    References:</span>
-<span class="sd">        van den Oord et al. "Neural Discrete Representation Learning"</span>
-<span class="sd">        https://arxiv.org/abs/1711.00937</span>
+<span class="sd">        num_embeddings: Codebook size.</span>
+<span class="sd">        embedding_dim: Code vector dimension (input channels).</span>
+<span class="sd">        dim: Number of spatial dims of the input: 1 ``(B, C, L)``, 2 or 3.</span>
+<span class="sd">        beta: Commitment loss weight.</span>
+<span class="sd">        sane_index_shape: Return indices shaped ``(B, *spatial)``; otherwise flat.</span>
+<span class="sd">        use_norm: L2-normalise inputs and codes (cosine-similarity matching).</span>
+<span class="sd">        use_ema: EMA codebook updates.</span>
+<span class="sd">        ema_decay: EMA decay.</span>
+<span class="sd">        reset_unused_codes: Re-initialise codes unused for more than</span>
+<span class="sd">            ``dead_code_threshold`` training batches. Requires ``use_ema``.</span>
+<span class="sd">        dead_code_threshold: See ``reset_unused_codes``.</span>
 <span class="sd">    """</span>
 
     <span class="c1"># Chunk size for distance computation. Vectors are processed in chunks of this</span>
@@ -1229,15 +921,21 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">embedding</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Embedding</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">n_e</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">e_dim</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">uniform_</span><span class="p">(</span><span class="o">-</span><span class="mf">1.0</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">n_e</span><span class="p">,</span> <span class="mf">1.0</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">n_e</span><span class="p">)</span>
 
+        <span class="k">if</span> <span class="n">reset_unused_codes</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">use_ema</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"reset_unused_codes=True requires use_ema=True "</span>
+                <span class="s2">"(dead codes are tracked by the EMA statistics)."</span>
+            <span class="p">)</span>
+
         <span class="k">if</span> <span class="n">use_ema</span><span class="p">:</span>
-            <span class="c1"># EMA codebook: don't update embedding weights via gradient</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">requires_grad</span> <span class="o">=</span> <span class="kc">False</span>
-
-            <span class="c1"># Track cluster sizes and embedding sums for EMA updates</span>
+            <span class="c1"># Both statistics start at zero so that embedding = sum / count is an</span>
+            <span class="c1"># unbiased running mean of the vectors assigned to each code. Codes that</span>
+            <span class="c1"># have never been assigned keep their initial weights.</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"ema_cluster_size"</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">num_embeddings</span><span class="p">))</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"ema_embed_sum"</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">clone</span><span class="p">())</span>
-
-            <span class="c1"># Track batches since each code was last used (for dead code detection)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span>
+                <span class="s2">"ema_embed_sum"</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">num_embeddings</span><span class="p">,</span> <span class="n">embedding_dim</span><span class="p">)</span>
+            <span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span><span class="s2">"batches_since_used"</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="n">num_embeddings</span><span class="p">))</span></div>
 
 
@@ -1248,23 +946,8 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="n">x</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_find_nearest_embedding</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">z_flattened</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Find nearest codebook entry for each vector.</span>
-
-<span class="sd">        Uses chunked computation to reduce peak memory when the number of</span>
-<span class="sd">        vectors is large. The full distance matrix for N vectors and K</span>
-<span class="sd">        embeddings requires O(N×K) memory, which becomes problematic for</span>
-<span class="sd">        3D volumes (e.g., 128K vectors × 1K embeddings = 0.5GB).</span>
-
-<span class="sd">        Chunked processing reduces peak memory to O(chunk_size×K) while</span>
-<span class="sd">        maintaining identical output. On CPU, this also improves cache</span>
-<span class="sd">        utilization for a modest speedup.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            z_flattened: Input vectors, shape (N, embedding_dim)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Indices of nearest embeddings, shape (N,)</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Index of the nearest code for each row of ``(N, embedding_dim)`` input,</span>
+<span class="sd">        computed in chunks to bound the ``N x num_embeddings`` distance matrix."""</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">use_norm</span><span class="p">:</span>
             <span class="n">z_flattened</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="n">z_flattened</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
             <span class="n">embeddings</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">normalize</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="o">.</span><span class="n">weight</span><span class="p">,</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
@@ -1309,55 +992,20 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">_update_ema</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">z_flattened</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">encoding_indices</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Update codebook via exponential moving average.</span>
+<span class="w">        </span><span class="sd">"""EMA codebook update: e_k = EMA(sum of z assigned to k) / EMA(count of k).</span>
 
-<span class="sd">        EMA Update Rule</span>
-<span class="sd">        ---------------</span>
-<span class="sd">        For each code k:</span>
-<span class="sd">            N_k ← γ * N_k + (1-γ) * n_k           # Update count</span>
-<span class="sd">            m_k ← γ * m_k + (1-γ) * Σ z_i[k=k]    # Update sum</span>
-<span class="sd">            e_k ← m_k / N_k                        # Normalize</span>
-
-<span class="sd">        Where:</span>
-<span class="sd">            γ = ema_decay</span>
-<span class="sd">            n_k = number of vectors assigned to code k in this batch</span>
-<span class="sd">            z_i[k=k] = vectors assigned to code k</span>
-
-<span class="sd">        This is more stable than gradient updates because:</span>
-<span class="sd">        1. All codes get some update signal (via decay)</span>
-<span class="sd">        2. Updates are proportional to usage</span>
-<span class="sd">        3. No optimizer state to manage</span>
-
-<span class="sd">        Distributed Training</span>
-<span class="sd">        --------------------</span>
-<span class="sd">        When using DistributedDataParallel (DDP), each worker sees different</span>
-<span class="sd">        batches. The EMA statistics must be synchronized across workers to</span>
-<span class="sd">        keep codebooks consistent. We all-reduce cluster_size and embed_sum</span>
-<span class="sd">        before the EMA update.</span>
-
-<span class="sd">        Note: This adds communication overhead but is essential for correctness.</span>
-<span class="sd">        Without synchronization, codebooks diverge across workers after ~100 steps.</span>
+<span class="sd">        Statistics are all-reduced under torch.distributed so every rank keeps</span>
+<span class="sd">        the same codebook.</span>
 <span class="sd">        """</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span><span class="p">:</span>
-            <span class="k">return</span>
-
         <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">no_grad</span><span class="p">():</span>
-            <span class="c1"># One-hot encoding of assignments</span>
             <span class="n">encodings</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">one_hot</span><span class="p">(</span><span class="n">encoding_indices</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">n_e</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
-
-            <span class="c1"># Count assignments per code</span>
             <span class="n">cluster_size</span> <span class="o">=</span> <span class="n">encodings</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+            <span class="n">embed_sum</span> <span class="o">=</span> <span class="n">encodings</span><span class="o">.</span><span class="n">t</span><span class="p">()</span> <span class="o">@</span> <span class="n">z_flattened</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
 
-            <span class="c1"># Sum of vectors assigned to each code</span>
-            <span class="n">embed_sum</span> <span class="o">=</span> <span class="n">encodings</span><span class="o">.</span><span class="n">t</span><span class="p">()</span> <span class="o">@</span> <span class="n">z_flattened</span>
-
-            <span class="c1"># Distributed training: synchronize statistics across workers</span>
-            <span class="c1"># This ensures all workers have consistent codebooks</span>
             <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">distributed</span><span class="o">.</span><span class="n">is_initialized</span><span class="p">():</span>
                 <span class="n">torch</span><span class="o">.</span><span class="n">distributed</span><span class="o">.</span><span class="n">all_reduce</span><span class="p">(</span><span class="n">cluster_size</span><span class="p">)</span>
                 <span class="n">torch</span><span class="o">.</span><span class="n">distributed</span><span class="o">.</span><span class="n">all_reduce</span><span class="p">(</span><span class="n">embed_sum</span><span class="p">)</span>
 
-            <span class="c1"># EMA update (in-place for efficiency)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">ema_cluster_size</span><span class="o">.</span><span class="n">mul_</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ema_decay</span><span class="p">)</span><span class="o">.</span><span class="n">add_</span><span class="p">(</span>
                 <span class="n">cluster_size</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">ema_decay</span>
             <span class="p">)</span>
@@ -1365,46 +1013,39 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">embed_sum</span><span class="p">,</span> <span class="n">alpha</span><span class="o">=</span><span class="mi">1</span> <span class="o">-</span> <span class="bp">self</span><span class="o">.</span><span class="n">ema_decay</span>
             <span class="p">)</span>
 
-            <span class="c1"># Update embeddings: e_k = m_k / N_k</span>
-            <span class="c1"># Use clamp instead of addition to prevent division by small numbers in float16</span>
-            <span class="c1"># 1e-3 is safe for float16 (min positive ~6e-8) and prevents precision issues</span>
-            <span class="n">n</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">ema_cluster_size</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="mf">1e-3</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">copy_</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ema_embed_sum</span> <span class="o">/</span> <span class="n">n</span><span class="p">)</span>
+            <span class="c1"># Codes with (almost) no assignment history keep their current weight.</span>
+            <span class="n">n</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">ema_cluster_size</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+            <span class="n">seen</span> <span class="o">=</span> <span class="n">n</span> <span class="o">&gt;</span> <span class="mf">1e-5</span>
+            <span class="n">weight</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">data</span>
+            <span class="n">weight</span><span class="o">.</span><span class="n">copy_</span><span class="p">(</span>
+                <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">seen</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">ema_embed_sum</span> <span class="o">/</span> <span class="n">n</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="mf">1e-5</span><span class="p">),</span> <span class="n">weight</span><span class="p">)</span>
+            <span class="p">)</span>
 
-            <span class="c1"># Track code usage for dead code detection (in-place)</span>
             <span class="n">used_codes</span> <span class="o">=</span> <span class="n">cluster_size</span> <span class="o">&gt;</span> <span class="mi">0</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">batches_since_used</span><span class="p">[</span><span class="n">used_codes</span><span class="p">]</span> <span class="o">=</span> <span class="mi">0</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">batches_since_used</span><span class="p">[</span><span class="o">~</span><span class="n">used_codes</span><span class="p">]</span> <span class="o">+=</span> <span class="mi">1</span>
 
-            <span class="c1"># Reset dead codes</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">reset_unused_codes</span><span class="p">:</span>
                 <span class="bp">self</span><span class="o">.</span><span class="n">_reset_dead_codes</span><span class="p">(</span><span class="n">z_flattened</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_reset_dead_codes</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">z_flattened</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Reset codes that haven't been used for many batches.</span>
-
-<span class="sd">        Dead codes are re-initialized to random encoder outputs from the</span>
-<span class="sd">        current batch, giving them a chance to be selected again.</span>
-
-<span class="sd">        Note: This method uses .item() and torch.randperm() which are not</span>
-<span class="sd">        compatible with torch.compile(fullgraph=True) or torch.vmap.</span>
-<span class="sd">        It should only be called outside compiled regions (guarded at callsite).</span>
-<span class="sd">        """</span>
-        <span class="c1"># Defense-in-depth: skip if called during compilation (should not happen</span>
-        <span class="c1"># since _update_ema callsite is guarded, but protects against future misuse)</span>
+<span class="w">        </span><span class="sd">"""Re-initialise codes unused for ``dead_code_threshold`` batches to random</span>
+<span class="sd">        encoder outputs from the current batch. Not traceable by torch.compile."""</span>
         <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">compiler</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">():</span>
             <span class="k">return</span>
 
         <span class="n">dead_codes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">batches_since_used</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">dead_code_threshold</span>
-
         <span class="k">if</span> <span class="ow">not</span> <span class="n">dead_codes</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
             <span class="k">return</span>
 
-        <span class="n">num_dead</span> <span class="o">=</span> <span class="n">dead_codes</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">()</span>
-
-        <span class="c1"># Sample random encoder outputs to replace dead codes</span>
-        <span class="c1"># Note: randperm is non-deterministic; keep out of compiled/vmap regions</span>
-        <span class="n">random_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span><span class="n">z_flattened</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">0</span><span class="p">))[:</span><span class="n">num_dead</span><span class="p">]</span>
+        <span class="n">num_dead</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">dead_codes</span><span class="o">.</span><span class="n">sum</span><span class="p">()</span><span class="o">.</span><span class="n">item</span><span class="p">())</span>
+        <span class="n">num_vectors</span> <span class="o">=</span> <span class="n">z_flattened</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
+        <span class="n">device</span> <span class="o">=</span> <span class="n">z_flattened</span><span class="o">.</span><span class="n">device</span>
+        <span class="c1"># Sample with replacement when there are more dead codes than vectors.</span>
+        <span class="k">if</span> <span class="n">num_dead</span> <span class="o">&lt;=</span> <span class="n">num_vectors</span><span class="p">:</span>
+            <span class="n">random_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span><span class="n">num_vectors</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)[:</span><span class="n">num_dead</span><span class="p">]</span>
+        <span class="k">else</span><span class="p">:</span>
+            <span class="n">random_indices</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randint</span><span class="p">(</span><span class="n">num_vectors</span><span class="p">,</span> <span class="p">(</span><span class="n">num_dead</span><span class="p">,),</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
         <span class="n">new_embeddings</span> <span class="o">=</span> <span class="p">(</span>
             <span class="n">z_flattened</span><span class="p">[</span><span class="n">random_indices</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="o">.</span><span class="n">weight</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
         <span class="p">)</span>
@@ -1421,13 +1062,11 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="VectorQuantizer.get_codebook_usage">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.VectorQuantizer.get_codebook_usage">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">get_codebook_usage</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">float</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Get codebook utilization statistics.</span>
+<span class="w">        </span><span class="sd">"""EMA-based usage statistics (all zero unless ``use_ema``).</span>
 
-<span class="sd">        Returns:</span>
-<span class="sd">            Dictionary with:</span>
-<span class="sd">            - 'perplexity': Exponential of entropy (higher = more uniform usage)</span>
-<span class="sd">            - 'usage_fraction': Fraction of codes used at least once</span>
-<span class="sd">            - 'dead_codes': Number of codes never used</span>
+<span class="sd">        Returns ``perplexity`` (exp of the entropy of EMA code counts),</span>
+<span class="sd">        ``usage_fraction`` (codes with non-negligible EMA count) and</span>
+<span class="sd">        ``dead_codes`` (codes unused for more than ``dead_code_threshold`` batches).</span>
 <span class="sd">        """</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">use_ema</span><span class="p">:</span>
             <span class="k">return</span> <span class="p">{</span><span class="s2">"perplexity"</span><span class="p">:</span> <span class="mf">0.0</span><span class="p">,</span> <span class="s2">"usage_fraction"</span><span class="p">:</span> <span class="mf">0.0</span><span class="p">,</span> <span class="s2">"dead_codes"</span><span class="p">:</span> <span class="mf">0.0</span><span class="p">}</span>
@@ -1469,91 +1108,40 @@ window.runMermaid = runMermaid;</script>
         <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch *spatial_loss"</span><span class="p">],</span>
         <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch *spatial"</span><span class="p">],</span>
     <span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Quantize input to nearest codebook entry.</span>
+<span class="w">        </span><span class="sd">"""Quantize ``z`` of shape ``(B, C, *spatial)``.</span>
 
-<span class="sd">        Args:</span>
-<span class="sd">            z: Encoder output, shape (B, C, L), (B, C, H, W), or (B, C, H, W, D)</span>
-<span class="sd">            temp: Temperature for soft quantization (unused, for API compatibility)</span>
-<span class="sd">            rescale_logits: Whether to rescale distance logits (unused)</span>
-<span class="sd">            return_logits: Whether to return distance logits (unused)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            z_q: Quantized output with straight-through gradient</span>
-<span class="sd">            loss: Combined codebook + commitment loss</span>
-<span class="sd">            indices: Selected codebook indices</span>
+<span class="sd">        ``temp``, ``rescale_logits`` and ``return_logits`` are accepted for call</span>
+<span class="sd">        compatibility with other quantizers and ignored.</span>
 <span class="sd">        """</span>
-        <span class="c1"># dim is validated at init time (must be 2 or 3)</span>
-        <span class="n">dim</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span>
-
-        <span class="c1"># Rearrange to (batch, spatial..., channels)</span>
-        <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="n">z</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b c l -&gt; b l c"</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-            <span class="n">z</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b c h w -&gt; b h w c"</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">z</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b c h w d -&gt; b h w d c"</span><span class="p">)</span>
-
+        <span class="n">z</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">movedim</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">)</span>  <span class="c1"># (B, *spatial, C)</span>
         <span class="n">batch_spatial_shape</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-        <span class="n">z_flattened</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">e_dim</span><span class="p">)</span>
+        <span class="n">z_flattened</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">e_dim</span><span class="p">)</span>
 
-        <span class="c1"># Find nearest codebook entry (uses chunked computation for large inputs)</span>
         <span class="n">encoding_indices</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_find_nearest_embedding</span><span class="p">(</span><span class="n">z_flattened</span><span class="p">)</span>
-
-        <span class="c1"># Lookup quantized vectors</span>
-        <span class="n">z_q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="p">(</span><span class="n">encoding_indices</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span>
-
-        <span class="c1"># Apply optional normalization</span>
-        <span class="n">z_q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize</span><span class="p">(</span><span class="n">z_q</span><span class="p">)</span>
+        <span class="n">z_q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="p">(</span><span class="n">encoding_indices</span><span class="p">)</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">))</span>
         <span class="n">z</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize</span><span class="p">(</span><span class="n">z</span><span class="p">)</span>
 
-        <span class="c1"># EMA update skipped during torch.compile for fullgraph compatibility</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">use_ema</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">training</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">compiler</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">():</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_update_ema</span><span class="p">(</span><span class="n">z_flattened</span><span class="p">,</span> <span class="n">encoding_indices</span><span class="p">)</span>
 
-        <span class="c1"># Compute losses (per-sample, keeping spatial dims)</span>
-        <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="n">reduce_dims</span> <span class="o">=</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">]</span>  <span class="c1"># l, c</span>
-        <span class="k">elif</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-            <span class="n">reduce_dims</span> <span class="o">=</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">]</span>  <span class="c1"># h, w, c</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">reduce_dims</span> <span class="o">=</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">4</span><span class="p">]</span>  <span class="c1"># h, w, d, c</span>
-
+        <span class="c1"># Per-sample losses, reduced over spatial and channel dims.</span>
+        <span class="n">reduce_dims</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="nb">range</span><span class="p">(</span><span class="mi">1</span><span class="p">,</span> <span class="n">z</span><span class="o">.</span><span class="n">ndim</span><span class="p">))</span>
+        <span class="n">commitment_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span>
+            <span class="p">(</span><span class="n">z_q</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">-</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">(),</span> <span class="n">dim</span><span class="o">=</span><span class="n">reduce_dims</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span>
+        <span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">use_ema</span><span class="p">:</span>
-            <span class="c1"># With EMA, we only need commitment loss (encoder → codebook)</span>
-            <span class="c1"># The codebook is updated via EMA, not gradients</span>
-            <span class="n">loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">beta</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span>
-                <span class="p">(</span><span class="n">z_q</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">-</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">(),</span> <span class="n">dim</span><span class="o">=</span><span class="n">reduce_dims</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span>
-            <span class="p">)</span>
+            <span class="n">loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">beta</span> <span class="o">*</span> <span class="n">commitment_loss</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># Standard VQ loss: codebook + commitment</span>
-            <span class="c1"># Codebook loss: ||sg[z] - e||² (moves codes toward encoder outputs)</span>
             <span class="n">codebook_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span>
                 <span class="p">(</span><span class="n">z_q</span> <span class="o">-</span> <span class="n">z</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span><span class="o">.</span><span class="n">square</span><span class="p">(),</span> <span class="n">dim</span><span class="o">=</span><span class="n">reduce_dims</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span>
             <span class="p">)</span>
-
-            <span class="c1"># Commitment loss: ||z - sg[e]||² (moves encoder toward codes)</span>
-            <span class="n">commitment_loss</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span>
-                <span class="p">(</span><span class="n">z_q</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span> <span class="o">-</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">square</span><span class="p">(),</span> <span class="n">dim</span><span class="o">=</span><span class="n">reduce_dims</span><span class="p">,</span> <span class="n">keepdim</span><span class="o">=</span><span class="kc">True</span>
-            <span class="p">)</span>
-
             <span class="n">loss</span> <span class="o">=</span> <span class="n">codebook_loss</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">beta</span> <span class="o">*</span> <span class="n">commitment_loss</span>
 
-        <span class="c1"># Straight-through estimator: gradient flows to z, but forward uses z_q</span>
-        <span class="n">z_q</span> <span class="o">=</span> <span class="n">z</span> <span class="o">+</span> <span class="p">(</span><span class="n">z_q</span> <span class="o">-</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
+        <span class="n">z_q</span> <span class="o">=</span> <span class="p">(</span><span class="n">z</span> <span class="o">+</span> <span class="p">(</span><span class="n">z_q</span> <span class="o">-</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span><span class="o">.</span><span class="n">movedim</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>  <span class="c1"># straight-through</span>
 
-        <span class="c1"># Reshape back to (batch, channels, spatial...)</span>
-        <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="n">z_q</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z_q</span><span class="p">,</span> <span class="s2">"b l c -&gt; b c l"</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-            <span class="n">z_q</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z_q</span><span class="p">,</span> <span class="s2">"b h w c -&gt; b c h w"</span><span class="p">)</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="n">z_q</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z_q</span><span class="p">,</span> <span class="s2">"b h w d c -&gt; b c h w d"</span><span class="p">)</span>
-
-        <span class="c1"># Reshape indices to spatial shape</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">sane_index_shape</span><span class="p">:</span>
             <span class="n">encoding_indices</span> <span class="o">=</span> <span class="n">encoding_indices</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">batch_spatial_shape</span><span class="p">)</span>
 
-        <span class="c1"># Use int32 for efficient storage (supports vocab up to 2B)</span>
         <span class="k">return</span> <span class="n">z_q</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="n">loss</span><span class="p">,</span> <span class="n">encoding_indices</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span></div>
 
 
@@ -1564,15 +1152,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">indices</span><span class="p">:</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch"</span><span class="p">],</span>
         <span class="n">shape</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch embedding_dim"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Convert indices back to codebook embeddings.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            indices: Codebook indices</span>
-<span class="sd">            shape: Optional shape to reshape output</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Codebook embeddings for given indices</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Alias of :meth:`get_codebook_entry`."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">get_codebook_entry</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="n">shape</span><span class="p">)</span></div>
 
 
@@ -1583,25 +1163,15 @@ window.runMermaid = runMermaid;</script>
         <span class="n">indices</span><span class="p">:</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"*batch"</span><span class="p">],</span>
         <span class="n">shape</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Lookup codebook entries by index.</span>
+<span class="w">        </span><span class="sd">"""Codes for ``indices``, channels-last ``(*indices.shape, embedding_dim)``.</span>
 
-<span class="sd">        Args:</span>
-<span class="sd">            indices: Codebook indices (flat or spatial)</span>
-<span class="sd">            shape: Target shape for output</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Codebook embeddings, reshaped if shape provided</span>
+<span class="sd">        If ``shape`` (channels-last, e.g. ``(B, H, W, C)``) is given, the codes are</span>
+<span class="sd">        reshaped to it and returned channels-first.</span>
 <span class="sd">        """</span>
         <span class="n">z_q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_normalize</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">embedding</span><span class="p">(</span><span class="n">indices</span><span class="p">))</span>
 
         <span class="k">if</span> <span class="n">shape</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">z_q</span> <span class="o">=</span> <span class="n">z_q</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">shape</span><span class="p">)</span>
-            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
-                <span class="n">z_q</span> <span class="o">=</span> <span class="n">z_q</span><span class="o">.</span><span class="n">permute</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span>
-            <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
-                <span class="n">z_q</span> <span class="o">=</span> <span class="n">z_q</span><span class="o">.</span><span class="n">permute</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">)</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span>
-            <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
-                <span class="n">z_q</span> <span class="o">=</span> <span class="n">z_q</span><span class="o">.</span><span class="n">permute</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">)</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span>
+            <span class="n">z_q</span> <span class="o">=</span> <span class="n">z_q</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">shape</span><span class="p">)</span><span class="o">.</span><span class="n">movedim</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span>
 
         <span class="k">return</span> <span class="n">z_q</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span></div>
 </div>
@@ -1611,59 +1181,25 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="LFQuantizer">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.LFQuantizer">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">LFQuantizer</span><span class="p">(</span><span class="n">BaseQuantizer</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Lookup-Free Quantization - Binary Codebook with Entropy Regularization.</span>
+<span class="w">    </span><span class="sd">"""Lookup-free quantization (Yu et al., 2023, arXiv:2310.05737).</span>
 
-<span class="sd">    LFQ takes the implicit codebook idea to its extreme: the codebook is simply</span>
-<span class="sd">    all 2^d binary vectors in {-1, +1}^d. No learning, no storage - just sign</span>
-<span class="sd">    quantization with optional entropy regularization.</span>
-
-<span class="sd">    The LFQ Philosophy</span>
-<span class="sd">    ------------------</span>
-<span class="sd">    Why learn a codebook when binary codes are universal? Any continuous vector</span>
-<span class="sd">    can be approximated by its sign pattern, and with enough dimensions, this</span>
-<span class="sd">    provides sufficient expressiveness.</span>
-
-<span class="sd">    The codebook is implicitly defined as:</span>
-<span class="sd">        C = {c ∈ {-1, +1}^d : all binary sign vectors}</span>
-
-<span class="sd">    Quantization is simply: q(z) = sign(z)</span>
-
-<span class="sd">    Entropy Regularization</span>
-<span class="sd">    ----------------------</span>
-<span class="sd">    To prevent codebook collapse (always selecting the same codes), LFQ can add</span>
-<span class="sd">    entropy regularization that encourages uniform code usage:</span>
-
-<span class="sd">        L_entropy = H(avg_prob) - avg(H(prob))</span>
-
-<span class="sd">    where prob is the soft assignment probability over codes.</span>
-
-<span class="sd">    This pushes the model toward using all available codes equally.</span>
+<span class="sd">    Each code channel is quantized to its sign (straight-through), so a code is</span>
+<span class="sd">    a ``codebook_dim``-bit integer. The loss is ``commitment_loss_weight`` times</span>
+<span class="sd">    the commitment term, plus, if ``entropy_loss``, ``entropy_loss_weight`` times</span>
+<span class="sd">    (mean per-sample entropy - entropy of the mean code distribution); the</span>
+<span class="sd">    entropy is estimated on at most ``entropy_sample_size`` vectors.</span>
 
 <span class="sd">    Args:</span>
-<span class="sd">        codebook_size: Target codebook size (must be power of 2)</span>
-<span class="sd">        codebook_dim: Dimension of binary codes (= log2(codebook_size))</span>
-<span class="sd">        dim: Spatial dimension (2 or 3)</span>
-<span class="sd">        num_codebooks: Number of independent codebooks (rarely used)</span>
-<span class="sd">        embedding_dim: Input/output dimension (projects to/from codebook_dim)</span>
-<span class="sd">        entropy_loss_weight: Weight for entropy regularization</span>
-<span class="sd">        commitment_loss_weight: Weight for commitment loss</span>
-<span class="sd">        default_temp: Temperature for soft entropy computation</span>
-<span class="sd">        entropy_loss: Whether to apply entropy regularization</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; # 256-code LFQ (8-bit binary codes)</span>
-<span class="sd">        &gt;&gt;&gt; lfq = LFQuantizer(</span>
-<span class="sd">        ...     codebook_size=256,</span>
-<span class="sd">        ...     codebook_dim=8,</span>
-<span class="sd">        ...     embedding_dim=64,</span>
-<span class="sd">        ...     entropy_loss=True</span>
-<span class="sd">        ... )</span>
-<span class="sd">        &gt;&gt;&gt; z = torch.randn(2, 64, 16, 16, 16)</span>
-<span class="sd">        &gt;&gt;&gt; z_q, loss, indices = lfq(z)</span>
-
-<span class="sd">    References:</span>
-<span class="sd">        Yu et al. "Language Model Beats Diffusion: Tokenizer is Key to Visual Generation"</span>
-<span class="sd">        https://arxiv.org/abs/2310.05737</span>
+<span class="sd">        codebook_size: Codes per codebook; must equal</span>
+<span class="sd">            ``2 ** (codebook_dim // num_codebooks)``.</span>
+<span class="sd">        codebook_dim: Total number of binary code channels.</span>
+<span class="sd">        dim: Spatial dimensionality of the input (2 or 3).</span>
+<span class="sd">        num_codebooks: Split the code channels into this many independent</span>
+<span class="sd">            codebooks; indices then gain a trailing ``num_codebooks`` axis.</span>
+<span class="sd">            Incompatible with ``entropy_loss``.</span>
+<span class="sd">        embedding_dim: Input/output channels; linear projections to and from</span>
+<span class="sd">            ``codebook_dim`` are added when it differs.</span>
+<span class="sd">        default_temp: Softmax temperature for the entropy estimate.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="LFQuantizer.__init__">
@@ -1698,7 +1234,19 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"match the per-codebook width used when num_codebooks &gt; 1. Either set "</span>
                 <span class="s2">"num_codebooks=1 or disable entropy_loss."</span>
             <span class="p">)</span>
+        <span class="k">if</span> <span class="n">codebook_dim</span> <span class="o">%</span> <span class="n">num_codebooks</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"codebook_dim (</span><span class="si">{</span><span class="n">codebook_dim</span><span class="si">}</span><span class="s2">) must be divisible by "</span>
+                <span class="sa">f</span><span class="s2">"num_codebooks (</span><span class="si">{</span><span class="n">num_codebooks</span><span class="si">}</span><span class="s2">)."</span>
+            <span class="p">)</span>
+        <span class="n">bits_per_codebook</span> <span class="o">=</span> <span class="n">codebook_dim</span> <span class="o">//</span> <span class="n">num_codebooks</span>
+        <span class="k">if</span> <span class="n">codebook_size</span> <span class="o">!=</span> <span class="mi">2</span><span class="o">**</span><span class="n">bits_per_codebook</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"codebook_size must be 2 ** (codebook_dim // num_codebooks) = "</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="mi">2</span><span class="o">**</span><span class="n">bits_per_codebook</span><span class="si">}</span><span class="s2">, got </span><span class="si">{</span><span class="n">codebook_size</span><span class="si">}</span><span class="s2">."</span>
+            <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">entropy_loss</span> <span class="o">=</span> <span class="n">entropy_loss</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span> <span class="o">=</span> <span class="n">codebook_size</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span> <span class="o">=</span> <span class="n">codebook_dim</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span> <span class="o">=</span> <span class="n">num_codebooks</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">default_temp</span> <span class="o">=</span> <span class="n">default_temp</span>
@@ -1718,9 +1266,6 @@ window.runMermaid = runMermaid;</script>
         <span class="p">)</span>
 
         <span class="k">if</span> <span class="n">entropy_loss</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span> <span class="o">=</span> <span class="n">codebook_size</span>
-
-            <span class="c1"># Use int64 to prevent overflow for codebook_dim &gt; 30</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">register_buffer</span><span class="p">(</span>
                 <span class="s2">"mask"</span><span class="p">,</span> <span class="mi">2</span> <span class="o">**</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">codebook_dim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span>
             <span class="p">)</span>
@@ -1742,123 +1287,76 @@ window.runMermaid = runMermaid;</script>
         <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch ..."</span><span class="p">],</span>
         <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch ..."</span><span class="p">],</span>
     <span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Quantize input using binary sign function.</span>
+<span class="w">        </span><span class="sd">"""Quantize ``z`` of shape ``(B, C, *spatial)``.</span>
 
-<span class="sd">        Args:</span>
-<span class="sd">            z: Encoder output</span>
-<span class="sd">            temp: Temperature for soft entropy (uses default_temp if None)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            z_q: Binary quantized output with STE gradient</span>
-<span class="sd">            loss: Commitment + optional entropy loss</span>
-<span class="sd">            indices: Binary code indices</span>
+<span class="sd">        Indices have shape ``(B, *spatial)``, or ``(B, *spatial, num_codebooks)``</span>
+<span class="sd">        if ``num_codebooks &gt; 1``; the loss has shape ``(B, 1, ..., 1)``.</span>
 <span class="sd">        """</span>
         <span class="n">temp</span> <span class="o">=</span> <span class="n">temp</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">default_temp</span>
+        <span class="n">spatial_ndim</span> <span class="o">=</span> <span class="n">z</span><span class="o">.</span><span class="n">ndim</span> <span class="o">-</span> <span class="mi">2</span>
 
-        <span class="c1"># dim is validated at init time (must be 2 or 3)</span>
-        <span class="n">dim</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span>
-
-        <span class="c1"># Rearrange to (batch, spatial, channels)</span>
         <span class="n">z</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b d ... -&gt; b ... d"</span><span class="p">)</span>
         <span class="n">z</span><span class="p">,</span> <span class="n">ps</span> <span class="o">=</span> <span class="n">pack</span><span class="p">([</span><span class="n">z</span><span class="p">],</span> <span class="s2">"b * d"</span><span class="p">)</span>
         <span class="n">z</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">project_in</span><span class="p">(</span><span class="n">z</span><span class="p">)</span>
         <span class="n">z</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z</span><span class="p">,</span> <span class="s2">"b n (c d) -&gt; b n c d"</span><span class="p">,</span> <span class="n">c</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span><span class="p">)</span>
 
-        <span class="c1"># Binary quantization: q(z) = sign(z) with STE</span>
         <span class="n">original_input</span> <span class="o">=</span> <span class="n">z</span>
-        <span class="n">z_q</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">z</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="o">-</span><span class="mf">1.0</span><span class="p">)</span>  <span class="c1"># Scalars broadcast, no temporary tensor</span>
-        <span class="n">z_q</span> <span class="o">=</span> <span class="n">z</span> <span class="o">+</span> <span class="p">(</span><span class="n">z_q</span> <span class="o">-</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>  <span class="c1"># STE</span>
+        <span class="n">z_q</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">z</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span> <span class="mf">1.0</span><span class="p">,</span> <span class="o">-</span><span class="mf">1.0</span><span class="p">)</span>
+        <span class="n">z_q</span> <span class="o">=</span> <span class="n">z</span> <span class="o">+</span> <span class="p">(</span><span class="n">z_q</span> <span class="o">-</span> <span class="n">z</span><span class="p">)</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span>
 
-        <span class="c1"># Commitment loss: encourage encoder to output near ±1</span>
         <span class="n">commit_loss</span> <span class="o">=</span> <span class="p">(</span><span class="n">original_input</span> <span class="o">-</span> <span class="n">z_q</span><span class="o">.</span><span class="n">detach</span><span class="p">())</span><span class="o">.</span><span class="n">square</span><span class="p">()</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">3</span><span class="p">])</span>
+        <span class="n">loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">commitment_loss_weight</span> <span class="o">*</span> <span class="n">commit_loss</span>
 
-        <span class="c1"># Reshape output</span>
         <span class="n">z_q</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z_q</span><span class="p">,</span> <span class="s2">"b n c d -&gt; b n (c d)"</span><span class="p">)</span>
         <span class="n">z_q</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">project_out</span><span class="p">(</span><span class="n">z_q</span><span class="p">)</span>
         <span class="n">z_q</span> <span class="o">=</span> <span class="n">unpack</span><span class="p">(</span><span class="n">z_q</span><span class="p">,</span> <span class="n">ps</span><span class="p">,</span> <span class="s2">"b * d"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
         <span class="n">z_q</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">z_q</span><span class="p">,</span> <span class="s2">"b ... d -&gt; b d ..."</span><span class="p">)</span>
 
-        <span class="n">loss</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">commitment_loss_weight</span> <span class="o">*</span> <span class="n">commit_loss</span>
-
-        <span class="c1"># Entropy regularization</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_loss</span><span class="p">:</span>
-            <span class="c1"># Compute indices from binary pattern</span>
-            <span class="n">indices</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">(</span>
-                <span class="p">(</span><span class="n">original_input</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">mask</span><span class="p">,</span> <span class="s2">"b n c d -&gt; b n c"</span><span class="p">,</span> <span class="s2">"sum"</span>
-            <span class="p">)</span>
-            <span class="n">indices</span> <span class="o">=</span> <span class="n">unpack</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="n">ps</span><span class="p">,</span> <span class="s2">"b * c"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
-            <span class="n">indices</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="s2">"... 1 -&gt; ..."</span><span class="p">)</span>
-
-            <span class="c1"># Soft assignment probabilities for entropy</span>
-            <span class="c1"># Sample for large batches to avoid O(N×2^d) memory/compute</span>
-            <span class="n">n_vectors</span> <span class="o">=</span> <span class="n">original_input</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">*</span> <span class="n">original_input</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">1</span><span class="p">]</span>
-            <span class="k">if</span> <span class="n">n_vectors</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_sample_size</span><span class="p">:</span>
-                <span class="n">flat_input</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">original_input</span><span class="p">,</span> <span class="s2">"b n c d -&gt; (b n) c d"</span><span class="p">)</span>
-                <span class="n">sample_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span>
-                    <span class="n">flat_input</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">flat_input</span><span class="o">.</span><span class="n">device</span>
-                <span class="p">)[:</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_sample_size</span><span class="p">]</span>
-                <span class="n">sampled_input</span> <span class="o">=</span> <span class="n">flat_input</span><span class="p">[</span><span class="n">sample_idx</span><span class="p">]</span>
-                <span class="n">distance</span> <span class="o">=</span> <span class="o">-</span><span class="mi">2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span>
-                    <span class="s2">"n c d, j d -&gt; n c j"</span><span class="p">,</span>
-                    <span class="n">sampled_input</span><span class="p">,</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">codebook</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">sampled_input</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span>
-                <span class="p">)</span>
-                <span class="n">prob</span> <span class="o">=</span> <span class="p">(</span><span class="o">-</span><span class="n">distance</span> <span class="o">/</span> <span class="n">temp</span><span class="p">)</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">per_sample_entropy</span> <span class="o">=</span> <span class="n">entropy</span><span class="p">(</span><span class="n">prob</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
-                <span class="n">avg_prob</span> <span class="o">=</span> <span class="n">prob</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
-                <span class="n">codebook_entropy</span> <span class="o">=</span> <span class="n">entropy</span><span class="p">(</span><span class="n">avg_prob</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
-            <span class="k">else</span><span class="p">:</span>
-                <span class="n">distance</span> <span class="o">=</span> <span class="o">-</span><span class="mi">2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span>
-                    <span class="s2">"... i d, j d -&gt; ... i j"</span><span class="p">,</span>
-                    <span class="n">original_input</span><span class="p">,</span>
-                    <span class="bp">self</span><span class="o">.</span><span class="n">codebook</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">original_input</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span>
-                <span class="p">)</span>
-                <span class="n">prob</span> <span class="o">=</span> <span class="p">(</span><span class="o">-</span><span class="n">distance</span> <span class="o">/</span> <span class="n">temp</span><span class="p">)</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
-                <span class="n">per_sample_entropy</span> <span class="o">=</span> <span class="n">entropy</span><span class="p">(</span><span class="n">prob</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">])</span>
-                <span class="n">avg_prob</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">(</span><span class="n">prob</span><span class="p">,</span> <span class="s2">"... c d -&gt; c d"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">)</span>
-                <span class="n">codebook_entropy</span> <span class="o">=</span> <span class="n">entropy</span><span class="p">(</span><span class="n">avg_prob</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
-
-            <span class="n">entropy_aux_loss</span> <span class="o">=</span> <span class="n">per_sample_entropy</span> <span class="o">-</span> <span class="n">codebook_entropy</span>
-
-            <span class="n">loss</span> <span class="o">=</span> <span class="n">loss</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_loss_weight</span> <span class="o">*</span> <span class="n">entropy_aux_loss</span>
-
-            <span class="c1"># Reshape loss to match expected output shape</span>
-            <span class="n">loss_shape</span> <span class="o">=</span> <span class="n">loss</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
-                <span class="n">loss_shape</span> <span class="o">=</span> <span class="n">loss_shape</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-
-            <span class="c1"># Use int32 for efficient storage (supports vocab up to 2B)</span>
-            <span class="k">return</span> <span class="n">z_q</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="n">loss_shape</span><span class="p">,</span> <span class="n">indices</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span>
-
-        <span class="c1"># Generate indices without entropy loss</span>
-        <span class="n">d_size</span> <span class="o">=</span> <span class="n">original_input</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>
-        <span class="n">mask</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">**</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
-            <span class="n">d_size</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">original_input</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
+        <span class="n">bit_values</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">**</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
+            <span class="n">z</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">z</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
         <span class="p">)</span>
-        <span class="n">indices</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">((</span><span class="n">original_input</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">*</span> <span class="n">mask</span><span class="p">,</span> <span class="s2">"b n c d -&gt; b n c"</span><span class="p">,</span> <span class="s2">"sum"</span><span class="p">)</span>
-
-        <span class="c1"># Unpack indices to spatial shape (consistent with entropy_loss=True path)</span>
+        <span class="n">indices</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">(</span>
+            <span class="p">(</span><span class="n">original_input</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">*</span> <span class="n">bit_values</span><span class="p">,</span> <span class="s2">"b n c d -&gt; b n c"</span><span class="p">,</span> <span class="s2">"sum"</span>
+        <span class="p">)</span>
         <span class="n">indices</span> <span class="o">=</span> <span class="n">unpack</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="n">ps</span><span class="p">,</span> <span class="s2">"b * c"</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="c1"># Remove codebook dim if single codebook (consistent with other quantizers)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span> <span class="o">==</span> <span class="mi">1</span><span class="p">:</span>
             <span class="n">indices</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">indices</span><span class="p">,</span> <span class="s2">"... 1 -&gt; ..."</span><span class="p">)</span>
 
-        <span class="c1"># Reshape loss</span>
-        <span class="n">loss_shape</span> <span class="o">=</span> <span class="n">loss</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
-        <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
-            <span class="n">loss_shape</span> <span class="o">=</span> <span class="n">loss_shape</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="mi">1</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_loss</span><span class="p">:</span>
+            <span class="c1"># Soft code assignments; subsample to bound the O(N x 2^d) cost.</span>
+            <span class="n">flat_input</span> <span class="o">=</span> <span class="n">rearrange</span><span class="p">(</span><span class="n">original_input</span><span class="p">,</span> <span class="s2">"b n c d -&gt; (b n) c d"</span><span class="p">)</span>
+            <span class="n">sampled</span> <span class="o">=</span> <span class="n">flat_input</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_sample_size</span>
+            <span class="k">if</span> <span class="n">sampled</span><span class="p">:</span>
+                <span class="n">sample_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">randperm</span><span class="p">(</span>
+                    <span class="n">flat_input</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">],</span> <span class="n">device</span><span class="o">=</span><span class="n">flat_input</span><span class="o">.</span><span class="n">device</span>
+                <span class="p">)[:</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_sample_size</span><span class="p">]</span>
+                <span class="n">inputs</span> <span class="o">=</span> <span class="n">flat_input</span><span class="p">[</span><span class="n">sample_idx</span><span class="p">]</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">inputs</span> <span class="o">=</span> <span class="n">original_input</span>
+            <span class="n">logits</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">torch</span><span class="o">.</span><span class="n">einsum</span><span class="p">(</span>
+                <span class="s2">"... d, j d -&gt; ... j"</span><span class="p">,</span> <span class="n">inputs</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">inputs</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
+            <span class="p">)</span>
+            <span class="n">prob</span> <span class="o">=</span> <span class="p">(</span><span class="n">logits</span> <span class="o">/</span> <span class="n">temp</span><span class="p">)</span><span class="o">.</span><span class="n">softmax</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">sampled</span><span class="p">:</span>
+                <span class="n">per_sample_entropy</span> <span class="o">=</span> <span class="n">entropy</span><span class="p">(</span><span class="n">prob</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+                <span class="n">avg_prob</span> <span class="o">=</span> <span class="n">prob</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="n">per_sample_entropy</span> <span class="o">=</span> <span class="n">entropy</span><span class="p">(</span><span class="n">prob</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">dim</span><span class="o">=</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">])</span>
+                <span class="n">avg_prob</span> <span class="o">=</span> <span class="n">reduce</span><span class="p">(</span><span class="n">prob</span><span class="p">,</span> <span class="s2">"... c d -&gt; c d"</span><span class="p">,</span> <span class="s2">"mean"</span><span class="p">)</span>
+            <span class="n">codebook_entropy</span> <span class="o">=</span> <span class="n">entropy</span><span class="p">(</span><span class="n">avg_prob</span><span class="p">)</span><span class="o">.</span><span class="n">mean</span><span class="p">()</span>
+            <span class="n">loss</span> <span class="o">=</span> <span class="n">loss</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">entropy_loss_weight</span> <span class="o">*</span> <span class="p">(</span>
+                <span class="n">per_sample_entropy</span> <span class="o">-</span> <span class="n">codebook_entropy</span>
+            <span class="p">)</span>
 
-        <span class="c1"># Use int32 for efficient storage (supports vocab up to 2B)</span>
-        <span class="k">return</span> <span class="n">z_q</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="n">loss_shape</span><span class="p">,</span> <span class="n">indices</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span></div>
+        <span class="n">loss</span> <span class="o">=</span> <span class="n">loss</span><span class="o">.</span><span class="n">reshape</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">*</span><span class="p">([</span><span class="mi">1</span><span class="p">]</span> <span class="o">*</span> <span class="p">(</span><span class="n">spatial_ndim</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)))</span>
+        <span class="k">return</span> <span class="n">z_q</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">),</span> <span class="n">loss</span><span class="p">,</span> <span class="n">indices</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">int32</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="LFQuantizer.get_codebook_size">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.LFQuantizer.get_codebook_size">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">get_codebook_size</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Return codebook size (2^codebook_dim)."""</span>
-        <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"codebook_size"</span><span class="p">):</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span>
-        <span class="k">return</span> <span class="mi">2</span><span class="o">**</span><span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span></div>
+<span class="w">        </span><span class="sd">"""Number of codes per codebook (``2 ** (codebook_dim // num_codebooks)``)."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_size</span></div>
 
 
 <div class="viewcode-block" id="LFQuantizer.indices_to_codes">
@@ -1866,40 +1364,17 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">indices_to_codes</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">indices</span><span class="p">:</span> <span class="n">Int</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"..."</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"..."</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Convert indices to binary codes.</span>
-
-<span class="sd">        For single codebook: indices shape ``[B, *spatial]``, returns ``[B, C, *spatial]``.</span>
-<span class="sd">        For multi-codebook: indices shape ``[B, *spatial, num_codebooks]``,</span>
-<span class="sd">        returns ``[B, C, *spatial]`` (codebook dim is consumed).</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            indices: Integer indices representing binary patterns</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Continuous codes in channels-first format</span>
-<span class="sd">        """</span>
-        <span class="n">d_size</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span>
-
+<span class="w">        </span><span class="sd">"""Inverse of the index computation in :meth:`forward`; returns</span>
+<span class="sd">        channels-first codes ``(B, C, *spatial)``."""</span>
+        <span class="n">bits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span>
+        <span class="n">bit_values</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">**</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
+            <span class="n">bits</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">indices</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
+        <span class="p">)</span>
+        <span class="n">codes</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">*</span> <span class="p">((</span><span class="n">indices</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">&amp;</span> <span class="n">bit_values</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span> <span class="o">-</span> <span class="mf">1.0</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">num_codebooks</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
-            <span class="c1"># Multi-codebook: indices [B, *spatial, num_codebooks], each index encodes d_size bits</span>
-            <span class="n">mask</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">**</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
-                <span class="n">d_size</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">indices</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
-            <span class="p">)</span>
-            <span class="n">codes</span> <span class="o">=</span> <span class="p">((</span><span class="n">indices</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">mask</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
-            <span class="n">codes</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">codes</span> <span class="o">-</span> <span class="mf">1.0</span>
-            <span class="c1"># [B, *spatial, num_codebooks, d_size] -&gt; [B, *spatial, codebook_dim]</span>
-            <span class="n">codes</span> <span class="o">=</span> <span class="n">codes</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span><span class="o">-</span><span class="mi">2</span><span class="p">)</span>
-        <span class="k">elif</span> <span class="nb">hasattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"codebook"</span><span class="p">):</span>
-            <span class="n">codes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">codebook</span><span class="p">[</span><span class="n">indices</span><span class="p">]</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># Single codebook: each index encodes codebook_dim bits</span>
-            <span class="n">mask</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">**</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">codebook_dim</span> <span class="o">-</span> <span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">indices</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span>
-            <span class="p">)</span>
-            <span class="n">codes</span> <span class="o">=</span> <span class="p">((</span><span class="n">indices</span><span class="o">.</span><span class="n">unsqueeze</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">)</span> <span class="o">&amp;</span> <span class="n">mask</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>
-            <span class="n">codes</span> <span class="o">=</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">codes</span> <span class="o">-</span> <span class="mf">1.0</span>
-
-        <span class="c1"># project_out returns (batch, *spatial, channels), need (batch, channels, *spatial)</span>
+            <span class="n">codes</span> <span class="o">=</span> <span class="n">codes</span><span class="o">.</span><span class="n">flatten</span><span class="p">(</span>
+                <span class="o">-</span><span class="mi">2</span>
+            <span class="p">)</span>  <span class="c1"># (..., num_codebooks, bits) -&gt; (..., codebook_dim)</span>
         <span class="n">codes</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">project_out</span><span class="p">(</span><span class="n">codes</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">codes</span><span class="o">.</span><span class="n">movedim</span><span class="p">(</span><span class="o">-</span><span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span></div>
 </div>

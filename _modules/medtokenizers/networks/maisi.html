@@ -448,6 +448,8 @@ window.runMermaid = runMermaid;</script>
   <h1>Source code for medtokenizers.networks.maisi</h1><div class="highlight"><pre>
 <span></span><span class="sd">"""MAISI tokenizer with NVIDIA model configuration."""</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">json</span>
+<span class="kn">import</span><span class="w"> </span><span class="nn">warnings</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">pathlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">Path</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">Optional</span><span class="p">,</span> <span class="n">Union</span>
 
@@ -464,8 +466,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    To use published NVIDIA MAISI weights, first convert them with</span>
 <span class="sd">    ``scripts/convert_maisi_to_hf.py`` and then load the converted checkpoint via</span>
 <span class="sd">    :meth:`from_pretrained`. Note that NVIDIA MAISI model weights are distributed</span>
-<span class="sd">    under the NVIDIA Source Code License (NSCLv1), separate from this repository's</span>
-<span class="sd">    Apache-2.0 code license.</span>
+<span class="sd">    under the NVIDIA Source Code License (NSCLv1), separate from this library's</span>
+<span class="sd">    license.</span>
 <span class="sd">    """</span>
 
     <span class="n">DEFAULT_CONFIG</span> <span class="o">=</span> <span class="p">{</span>
@@ -505,12 +507,19 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">from_pretrained</span><span class="p">(</span>
         <span class="bp">cls</span><span class="p">,</span> <span class="n">pretrained_model_name_or_path</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"MAISITokenizer"</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Load from local checkpoint."""</span>
+<span class="w">        </span><span class="sd">"""Load a local checkpoint file or a directory written by ``save_pretrained``.</span>
+
+<span class="sd">        A directory's ``config.json`` is applied before ``kwargs``.</span>
+<span class="sd">        """</span>
+        <span class="n">path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">pretrained_model_name_or_path</span><span class="p">)</span>
+        <span class="n">config_path</span> <span class="o">=</span> <span class="n">path</span> <span class="o">/</span> <span class="bp">cls</span><span class="o">.</span><span class="n">config_name</span>
+        <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">is_dir</span><span class="p">()</span> <span class="ow">and</span> <span class="n">config_path</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
+            <span class="k">with</span> <span class="nb">open</span><span class="p">(</span><span class="n">config_path</span><span class="p">)</span> <span class="k">as</span> <span class="n">f</span><span class="p">:</span>
+                <span class="n">kwargs</span> <span class="o">=</span> <span class="p">{</span><span class="o">**</span><span class="n">json</span><span class="o">.</span><span class="n">load</span><span class="p">(</span><span class="n">f</span><span class="p">),</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">}</span>
         <span class="k">return</span> <span class="bp">cls</span><span class="p">(</span><span class="n">pretrained</span><span class="o">=</span><span class="n">pretrained_model_name_or_path</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></div>
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_load_pretrained</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">path</span><span class="p">:</span> <span class="n">Union</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Path</span><span class="p">]):</span>
-<span class="w">        </span><span class="sd">"""Load weights from local path."""</span>
         <span class="n">path</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">path</span><span class="p">)</span>
 
         <span class="k">if</span> <span class="ow">not</span> <span class="n">path</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
@@ -520,18 +529,21 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"converted checkpoint."</span>
             <span class="p">)</span>
 
-        <span class="c1"># Check if path is a directory (traditional HuggingFace format)</span>
         <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">is_dir</span><span class="p">():</span>
-            <span class="n">checkpoint_path</span> <span class="o">=</span> <span class="n">path</span> <span class="o">/</span> <span class="s2">"pytorch_model.pt"</span>
-            <span class="k">if</span> <span class="ow">not</span> <span class="n">checkpoint_path</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
-                <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">[</span><span class="s2">"model.pt"</span><span class="p">,</span> <span class="s2">"tokenizer.pt"</span><span class="p">,</span> <span class="s2">"vae.pt"</span><span class="p">]:</span>
-                    <span class="k">if</span> <span class="p">(</span><span class="n">path</span> <span class="o">/</span> <span class="n">name</span><span class="p">)</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
-                        <span class="n">checkpoint_path</span> <span class="o">=</span> <span class="n">path</span> <span class="o">/</span> <span class="n">name</span>
-                        <span class="k">break</span>
-                <span class="k">else</span><span class="p">:</span>
-                    <span class="k">raise</span> <span class="ne">FileNotFoundError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"No checkpoint found in </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+            <span class="n">candidates</span> <span class="o">=</span> <span class="p">[</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">weights_name</span><span class="p">,</span>
+                <span class="s2">"pytorch_model.pt"</span><span class="p">,</span>
+                <span class="s2">"model.pt"</span><span class="p">,</span>
+                <span class="s2">"tokenizer.pt"</span><span class="p">,</span>
+                <span class="s2">"vae.pt"</span><span class="p">,</span>
+            <span class="p">]</span>
+            <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">candidates</span><span class="p">:</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">path</span> <span class="o">/</span> <span class="n">name</span><span class="p">)</span><span class="o">.</span><span class="n">exists</span><span class="p">():</span>
+                    <span class="n">checkpoint_path</span> <span class="o">=</span> <span class="n">path</span> <span class="o">/</span> <span class="n">name</span>
+                    <span class="k">break</span>
+            <span class="k">else</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">FileNotFoundError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"No checkpoint found in </span><span class="si">{</span><span class="n">path</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="c1"># Path is directly a checkpoint file</span>
             <span class="n">checkpoint_path</span> <span class="o">=</span> <span class="n">path</span>
 
         <span class="c1"># Converted MAISI checkpoints are plain state dicts (tensors only), optionally</span>
@@ -542,7 +554,14 @@ window.runMermaid = runMermaid;</script>
         <span class="k">elif</span> <span class="s2">"model"</span> <span class="ow">in</span> <span class="n">state_dict</span><span class="p">:</span>
             <span class="n">state_dict</span> <span class="o">=</span> <span class="n">state_dict</span><span class="p">[</span><span class="s2">"model"</span><span class="p">]</span>
 
-        <span class="bp">self</span><span class="o">.</span><span class="n">load_state_dict</span><span class="p">(</span><span class="n">state_dict</span><span class="p">,</span> <span class="n">strict</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+        <span class="n">missing</span><span class="p">,</span> <span class="n">unexpected</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">load_state_dict</span><span class="p">(</span><span class="n">state_dict</span><span class="p">,</span> <span class="n">strict</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">missing</span> <span class="ow">or</span> <span class="n">unexpected</span><span class="p">:</span>
+            <span class="n">warnings</span><span class="o">.</span><span class="n">warn</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"Partial load from </span><span class="si">{</span><span class="n">checkpoint_path</span><span class="si">}</span><span class="s2">: </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">missing</span><span class="p">)</span><span class="si">}</span><span class="s2"> missing keys "</span>
+                <span class="sa">f</span><span class="s2">"(e.g. </span><span class="si">{</span><span class="n">missing</span><span class="p">[:</span><span class="mi">3</span><span class="p">]</span><span class="si">}</span><span class="s2">), </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">unexpected</span><span class="p">)</span><span class="si">}</span><span class="s2"> unexpected keys "</span>
+                <span class="sa">f</span><span class="s2">"(e.g. </span><span class="si">{</span><span class="n">unexpected</span><span class="p">[:</span><span class="mi">3</span><span class="p">]</span><span class="si">}</span><span class="s2">)."</span><span class="p">,</span>
+                <span class="n">stacklevel</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span>
+            <span class="p">)</span>
 
 <div class="viewcode-block" id="MAISITokenizer.get_training_config">
 <a class="viewcode-back" href="../../../api/tokenizers.html#medtokenizers.MAISITokenizer.get_training_config">[docs]</a>

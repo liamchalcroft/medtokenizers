@@ -454,31 +454,11 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># The Encoder/Decoder/ResnetBlock/AttnBlock/Upsample/Downsample structure and the</span>
 <span class="c1"># nonlinearity/Normalize helpers follow that implementation (here generalized to 2D/3D).</span>
 <span class="c1"># See THIRD_PARTY_NOTICES.md for details.</span>
-<span class="sd">"""Neural network layers for encoder-decoder architectures.</span>
+<span class="sd">"""2D/3D convolutional encoder/decoder building blocks.</span>
 
-<span class="sd">This module provides the building blocks for VAE/VQ-VAE encoder and decoder</span>
-<span class="sd">networks, with full support for both 2D and 3D volumetric data. The design</span>
-<span class="sd">prioritizes memory efficiency and throughput for large medical imaging volumes.</span>
-
-<span class="sd">Architecture Philosophy</span>
-<span class="sd">-----------------------</span>
-<span class="sd">The encoder-decoder follows a U-Net-like progressive resolution structure:</span>
-<span class="sd">- Encoder: progressively downsamples while increasing channel depth</span>
-<span class="sd">- Decoder: progressively upsamples while decreasing channel depth</span>
-<span class="sd">- Skip connections are NOT used (unlike U-Net) to enable latent manipulation</span>
-
-<span class="sd">Memory Optimization</span>
-<span class="sd">-------------------</span>
-<span class="sd">For 3D medical images, memory is often the bottleneck. This module implements:</span>
-<span class="sd">1. **Channels-last memory format**: Improves cache locality for convolutions</span>
-<span class="sd">2. **Gradient checkpointing**: Trades compute for VRAM during training</span>
-<span class="sd">3. **Efficient upsampling**: Uses F.interpolate instead of repeat_interleave</span>
-
-<span class="sd">Performance Tips</span>
-<span class="sd">----------------</span>
-<span class="sd">- For 3D volumes, always use `torch.channels_last_3d` memory format</span>
-<span class="sd">- Enable checkpointing for volumes &gt; 128³ during training</span>
-<span class="sd">- Use `torch.backends.cudnn.benchmark = True` for consistent input sizes</span>
+<span class="sd">Convolution weights are created in channels-last layout; call</span>
+<span class="sd">``model.to(memory_format=torch.channels_last_3d)`` to run activations in the</span>
+<span class="sd">same layout.</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
@@ -510,34 +490,7 @@ window.runMermaid = runMermaid;</script>
     <span class="n">padding</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span><span class="p">,</span>
     <span class="o">**</span><span class="n">kwargs</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Factory for 2D/3D convolutions with optimal memory format.</span>
-
-<span class="sd">    Creates Conv2d or Conv3d based on spatial dimensionality. For 3D,</span>
-<span class="sd">    initializes weights in channels_last_3d format for improved cuDNN</span>
-<span class="sd">    kernel selection and cache efficiency on NVIDIA GPUs.</span>
-
-<span class="sd">    The channels-last format stores tensors as NHWDC instead of NCHWD,</span>
-<span class="sd">    which aligns better with cuDNN's internal representations and can</span>
-<span class="sd">    provide 20-40% throughput improvements for 3D convolutions.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-<span class="sd">        in_channels: Number of input channels</span>
-<span class="sd">        out_channels: Number of output channels</span>
-<span class="sd">        kernel_size: Convolution kernel size</span>
-<span class="sd">        stride: Convolution stride (default: 1)</span>
-<span class="sd">        padding: Convolution padding (default: 0)</span>
-<span class="sd">        **kwargs: Additional arguments passed to Conv2d/Conv3d</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Conv2d or Conv3d module with optimal memory layout</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; conv = get_conv(3, 64, 128, kernel_size=3, padding=1)</span>
-<span class="sd">        &gt;&gt;&gt; x = torch.randn(1, 64, 32, 32, 32)</span>
-<span class="sd">        &gt;&gt;&gt; x = x.to(memory_format=torch.channels_last_3d)</span>
-<span class="sd">        &gt;&gt;&gt; y = conv(x)  # Stays in channels_last_3d format</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""``nn.Conv2d``/``nn.Conv3d`` with channels-last weights."""</span>
     <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
         <span class="n">conv</span> <span class="o">=</span> <span class="n">nn</span><span class="o">.</span><span class="n">Conv2d</span><span class="p">(</span>
             <span class="n">in_channels</span><span class="p">,</span> <span class="n">out_channels</span><span class="p">,</span> <span class="n">kernel_size</span><span class="p">,</span> <span class="n">stride</span><span class="p">,</span> <span class="n">padding</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span>
@@ -553,18 +506,8 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">get_padding</span><span class="p">(</span><span class="n">dim</span><span class="p">:</span> <span class="n">SpatialDim</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Get asymmetric padding for strided convolutions.</span>
-
-<span class="sd">    When using stride=2 with kernel_size=3, we need asymmetric padding</span>
-<span class="sd">    to ensure output size is exactly input_size // 2. This pads only</span>
-<span class="sd">    the "end" of each spatial dimension.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Padding tuple for F.pad (reversed order: last dim first)</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""``F.pad`` padding of one voxel at the end of each spatial axis, so a</span>
+<span class="sd">    stride-2, kernel-3 conv halves even sizes exactly."""</span>
     <span class="c1"># F.pad format: (left, right, top, bottom[, front, back])</span>
     <span class="k">if</span> <span class="n">dim</span> <span class="o">==</span> <span class="mi">2</span><span class="p">:</span>
         <span class="k">return</span> <span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>  <span class="c1"># H and W padding</span>
@@ -573,29 +516,7 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">Upsample</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Learnable upsampling via nearest-neighbor interpolation + convolution.</span>
-
-<span class="sd">    Upsamples spatial dimensions by 2x using nearest-neighbor interpolation,</span>
-<span class="sd">    then applies a 3x3 convolution to learn smooth upsampling patterns.</span>
-<span class="sd">    This is preferred over transposed convolution to avoid checkerboard</span>
-<span class="sd">    artifacts.</span>
-
-<span class="sd">    Why not TransposedConv?</span>
-<span class="sd">    -----------------------</span>
-<span class="sd">    Transposed convolutions with stride=2 create overlapping output regions</span>
-<span class="sd">    that can cause checkerboard artifacts. Nearest-neighbor + conv avoids</span>
-<span class="sd">    this by ensuring uniform spatial coverage.</span>
-
-<span class="sd">    Implementation Note</span>
-<span class="sd">    -------------------</span>
-<span class="sd">    Uses F.interpolate instead of repeat_interleave for efficiency.</span>
-<span class="sd">    F.interpolate dispatches to optimized CUDA kernels and avoids</span>
-<span class="sd">    creating intermediate tensors.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-<span class="sd">        in_channels: Number of input/output channels</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""2x nearest-neighbour upsampling followed by a 3x3 conv."""</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">dim</span><span class="p">:</span> <span class="n">SpatialDim</span><span class="p">,</span> <span class="n">in_channels</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
@@ -606,36 +527,12 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial_upsampled"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Upsample input by 2x in all spatial dimensions.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor of shape (B, C, H, W) or (B, C, H, W, D)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Upsampled tensor with spatial dims doubled</span>
-<span class="sd">        """</span>
-        <span class="c1"># F.interpolate is faster than repeat_interleave and uses less memory</span>
         <span class="n">x</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">interpolate</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">scale_factor</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">_scale_factor</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"nearest"</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">conv</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">Downsample</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Strided convolution for 2x spatial downsampling.</span>
-
-<span class="sd">    Downsamples by factor of 2 using stride-2 convolution with asymmetric</span>
-<span class="sd">    padding. This learns spatial aggregation patterns rather than using</span>
-<span class="sd">    fixed pooling operations.</span>
-
-<span class="sd">    Why Strided Conv Over Pooling?</span>
-<span class="sd">    ------------------------------</span>
-<span class="sd">    1. Learnable: Can adapt to data-specific downsampling patterns</span>
-<span class="sd">    2. More expressive: Not limited to max/avg operations</span>
-<span class="sd">    3. Consistent with encoder design: Uses same conv blocks throughout</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-<span class="sd">        in_channels: Number of input/output channels</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""2x downsampling by a stride-2 3x3 conv (asymmetric end padding)."""</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">dim</span><span class="p">:</span> <span class="n">SpatialDim</span><span class="p">,</span> <span class="n">in_channels</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="nb">super</span><span class="p">()</span><span class="o">.</span><span class="fm">__init__</span><span class="p">()</span>
@@ -647,45 +544,15 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial_downsampled"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Downsample input by 2x in all spatial dimensions.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor of shape (B, C, H, W) or (B, C, H, W, D)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Downsampled tensor with spatial dims halved</span>
-<span class="sd">        """</span>
         <span class="c1"># Asymmetric padding for exact 2x downsampling</span>
         <span class="n">x</span> <span class="o">=</span> <span class="n">F</span><span class="o">.</span><span class="n">pad</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_padding</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"constant"</span><span class="p">,</span> <span class="n">value</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">conv</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">ResnetBlock</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Pre-activation residual block with GroupNorm.</span>
-
-<span class="sd">    Implements the "full pre-activation" residual block design where</span>
-<span class="sd">    normalization and activation precede each convolution. This provides</span>
-<span class="sd">    better gradient flow and is standard in modern autoencoder architectures.</span>
-
-<span class="sd">    Block Structure</span>
-<span class="sd">    ---------------</span>
-<span class="sd">    ```</span>
-<span class="sd">    x ─────────────────────────────┐</span>
-<span class="sd">    │                              │</span>
-<span class="sd">    ├─&gt; GroupNorm -&gt; Swish -&gt; Conv ├──&gt; (+)</span>
-<span class="sd">    │                              │</span>
-<span class="sd">    └─&gt; GroupNorm -&gt; Swish -&gt; Conv ┘</span>
-<span class="sd">           └── Dropout ──┘</span>
-<span class="sd">    ```</span>
-
-<span class="sd">    If in_channels != out_channels, a 1x1 conv is applied to the shortcut.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-<span class="sd">        in_channels: Number of input channels</span>
-<span class="sd">        out_channels: Number of output channels (default: same as input)</span>
-<span class="sd">        dropout: Dropout probability (default: 0.0)</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""Pre-activation residual block:</span>
+<span class="sd">    ``shortcut(x) + conv2(dropout(act(norm2(conv1(act(norm1(x)))))))``,</span>
+<span class="sd">    with a 1x1 conv shortcut when the channel count changes."""</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
@@ -715,14 +582,6 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels_out *spatial"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Apply residual block transformation.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Residual output: shortcut(x) + conv2(conv1(x))</span>
-<span class="sd">        """</span>
         <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm1</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
         <span class="n">h</span> <span class="o">=</span> <span class="n">nonlinearity</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
         <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">conv1</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
@@ -738,28 +597,8 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="AttnBlock">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.AttnBlock">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">AttnBlock</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Self-attention block with efficient scaled dot-product attention.</span>
-
-<span class="sd">    Applies multi-head self-attention over spatial dimensions to capture</span>
-<span class="sd">    long-range dependencies. Uses PyTorch's optimized scaled_dot_product_attention</span>
-<span class="sd">    which automatically selects the best kernel (Flash Attention when available).</span>
-
-<span class="sd">    When to Use Attention</span>
-<span class="sd">    ---------------------</span>
-<span class="sd">    Attention is computationally expensive (O(n²) in spatial size), so it's</span>
-<span class="sd">    typically only used at lower resolutions (e.g., 32x32 or 16x16) where</span>
-<span class="sd">    the spatial dimension is small enough to be tractable.</span>
-
-<span class="sd">    Memory Considerations</span>
-<span class="sd">    ---------------------</span>
-<span class="sd">    For 3D volumes, attention at full resolution is usually infeasible.</span>
-<span class="sd">    Consider using attention only at the bottleneck resolution or using</span>
-<span class="sd">    more efficient variants like linear attention.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-<span class="sd">        in_channels: Number of input/output channels</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""Single-head self-attention over all spatial positions, with a residual</span>
+<span class="sd">    connection. Cost is quadratic in the number of voxels."""</span>
 
 <div class="viewcode-block" id="AttnBlock.__init__">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.AttnBlock.__init__">[docs]</a>
@@ -781,14 +620,6 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Apply self-attention over spatial dimensions.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Attention output with residual connection: x + attn(x)</span>
-<span class="sd">        """</span>
         <span class="n">h_</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">norm</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
         <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">q</span><span class="p">(</span><span class="n">h_</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">k</span><span class="p">(</span><span class="n">h_</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">v</span><span class="p">(</span><span class="n">h_</span><span class="p">)</span>
 
@@ -825,46 +656,19 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="Encoder">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.Encoder">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">Encoder</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Progressive encoder for VAE/VQ-VAE architectures.</span>
+<span class="w">    </span><span class="sd">"""Convolutional encoder.</span>
 
-<span class="sd">    The encoder progressively downsamples the input while increasing</span>
-<span class="sd">    channel depth, producing a low-resolution, high-channel latent</span>
-<span class="sd">    representation suitable for quantization or sampling.</span>
+<span class="sd">    Level ``i`` has ``num_res_blocks`` residual blocks with</span>
+<span class="sd">    ``channels * channels_mult[i]`` channels; the first</span>
+<span class="sd">    ``log2(spatial_compression / patch_size)`` levels end with a 2x downsample.</span>
+<span class="sd">    Attention follows each block at levels whose resolution is in</span>
+<span class="sd">    ``attn_resolutions`` (tracked from ``resolution``).</span>
 
-<span class="sd">    Architecture Overview</span>
-<span class="sd">    ---------------------</span>
-<span class="sd">    ::</span>
-
-<span class="sd">        Input (H, W, D) -&gt; conv_in -&gt; [ResBlock x N] -&gt; Downsample -&gt;</span>
-<span class="sd">                                      [ResBlock x N] -&gt; Downsample -&gt;</span>
-<span class="sd">                                      ...</span>
-<span class="sd">                                      [ResBlock x N] -&gt; (optional mid) -&gt;</span>
-<span class="sd">                                      norm -&gt; Swish -&gt; conv_out -&gt; Latent</span>
-
-<span class="sd">    Each resolution level contains:</span>
-<span class="sd">    - N residual blocks (increasing channel depth)</span>
-<span class="sd">    - Optional attention blocks (at specified resolutions)</span>
-<span class="sd">    - Downsampling (except at the last level)</span>
-
-<span class="sd">    Memory Optimization</span>
-<span class="sd">    -------------------</span>
-<span class="sd">    For large 3D volumes, enable gradient checkpointing to trade compute</span>
-<span class="sd">    for memory. This recomputes intermediate activations during backward</span>
-<span class="sd">    pass instead of storing them.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-<span class="sd">        in_channels: Number of input channels</span>
-<span class="sd">        channels: Base channel count (multiplied by channels_mult)</span>
-<span class="sd">        channels_mult: Channel multiplier for each resolution level</span>
-<span class="sd">        num_res_blocks: Number of residual blocks per resolution</span>
-<span class="sd">        attn_resolutions: Resolutions at which to apply attention</span>
-<span class="sd">        dropout: Dropout probability</span>
-<span class="sd">        resolution: Input resolution (for attention calculations)</span>
-<span class="sd">        z_channels: Output latent channels</span>
-<span class="sd">        spatial_compression: Total spatial compression factor</span>
-<span class="sd">        use_checkpointing: Enable gradient checkpointing (default: False)</span>
-<span class="sd">        **kwargs: Additional config (use_encoder_mid, patch_size, etc.)</span>
+<span class="sd">    Keyword-only options in ``kwargs``: ``use_encoder_mid`` (mid res/attn blocks,</span>
+<span class="sd">    default True; MAISI has none), ``use_output_nonlinearity`` (default True),</span>
+<span class="sd">    ``patch_size``/``patch_method``/``voronoi_jitter`` (fixed spatial-to-channel</span>
+<span class="sd">    compression before ``conv_in``, see :class:`SpatialCompressor`).</span>
+<span class="sd">    ``use_checkpointing`` enables activation checkpointing of residual blocks.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="Encoder.__init__">
@@ -903,7 +707,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">patch_size</span><span class="p">,</span>
                 <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"patch_method"</span><span class="p">,</span> <span class="s2">"haar"</span><span class="p">),</span>
                 <span class="n">dim</span><span class="p">,</span>
-                <span class="n">resolution</span><span class="o">=</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"resolution"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+                <span class="n">resolution</span><span class="o">=</span><span class="n">resolution</span><span class="p">,</span>
                 <span class="n">voronoi_jitter</span><span class="o">=</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"voronoi_jitter"</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">),</span>
             <span class="p">)</span>
         <span class="k">else</span><span class="p">:</span>
@@ -983,18 +787,6 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch z_channels *spatial_compressed"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Encode input to latent representation.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            x: Input tensor of shape (B, C, H, W) or (B, C, H, W, D)</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Latent tensor with reduced spatial dimensions</span>
-<span class="sd">        """</span>
-        <span class="c1"># Note: channels_last conversion removed - it confuses torch.compile</span>
-        <span class="c1"># Use model.to(memory_format=torch.channels_last_3d) at model level instead</span>
-
-        <span class="c1"># Optional spatial compression</span>
         <span class="n">x</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">compressor</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
 
         <span class="c1"># Initial convolution</span>
@@ -1023,12 +815,6 @@ window.runMermaid = runMermaid;</script>
             <span class="n">h</span> <span class="o">=</span> <span class="n">nonlinearity</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
         <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">conv_out</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
 
-        <span class="c1"># NOTE: We intentionally do NOT call h.contiguous() here.</span>
-        <span class="c1"># The tensor remains in channels_last_3d format, which is optimal for:</span>
-        <span class="c1"># 1. The downstream quant_conv (1x1 conv, format-agnostic)</span>
-        <span class="c1"># 2. The decoder (also uses channels_last_3d internally)</span>
-        <span class="c1"># Only the final model output should be converted to contiguous if needed.</span>
-
         <span class="k">return</span> <span class="n">h</span></div>
 </div>
 
@@ -1037,40 +823,11 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="Decoder">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.Decoder">[docs]</a>
 <span class="k">class</span><span class="w"> </span><span class="nc">Decoder</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Progressive decoder for VAE/VQ-VAE architectures.</span>
+<span class="w">    </span><span class="sd">"""Convolutional decoder mirroring :class:`Encoder`.</span>
 
-<span class="sd">    The decoder progressively upsamples the latent representation while</span>
-<span class="sd">    decreasing channel depth, reconstructing the original input dimensions.</span>
-<span class="sd">    Mirrors the encoder structure in reverse.</span>
-
-<span class="sd">    Architecture Overview</span>
-<span class="sd">    ---------------------</span>
-<span class="sd">    ::</span>
-
-<span class="sd">        Latent -&gt; conv_in -&gt; [mid blocks] -&gt;</span>
-<span class="sd">                  [ResBlock x N] -&gt; Upsample -&gt;</span>
-<span class="sd">                  [ResBlock x N] -&gt; Upsample -&gt;</span>
-<span class="sd">                  ...</span>
-<span class="sd">                  [ResBlock x N] -&gt; norm -&gt; Swish -&gt; conv_out -&gt; Output</span>
-
-<span class="sd">    NVIDIA MAISI Compatibility</span>
-<span class="sd">    --------------------------</span>
-<span class="sd">    The MAISI decoder has non-uniform block counts per stage ([2, 2, 0]).</span>
-<span class="sd">    This is controlled by the `decoder_blocks_per_stage` argument.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        dim: Spatial dimensionality (2 or 3)</span>
-<span class="sd">        out_channels: Number of output channels</span>
-<span class="sd">        channels: Base channel count</span>
-<span class="sd">        channels_mult: Channel multiplier for each resolution level</span>
-<span class="sd">        num_res_blocks: Default number of residual blocks per resolution</span>
-<span class="sd">        attn_resolutions: Resolutions at which to apply attention</span>
-<span class="sd">        dropout: Dropout probability</span>
-<span class="sd">        resolution: Output resolution</span>
-<span class="sd">        z_channels: Input latent channels</span>
-<span class="sd">        spatial_compression: Total spatial compression factor</span>
-<span class="sd">        use_checkpointing: Enable gradient checkpointing (default: False)</span>
-<span class="sd">        **kwargs: Additional config (decoder_blocks_per_stage, patch_size, etc.)</span>
+<span class="sd">    Mid blocks are always present. ``decoder_blocks_per_stage`` (in ``kwargs``)</span>
+<span class="sd">    overrides ``num_res_blocks`` per level, e.g. MAISI's ``[2, 2, 0]``. The</span>
+<span class="sd">    output is made contiguous for 3D.</span>
 <span class="sd">    """</span>
 
 <div class="viewcode-block" id="Decoder.__init__">
@@ -1109,7 +866,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">patch_size</span><span class="p">,</span>
                 <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"patch_method"</span><span class="p">,</span> <span class="s2">"haar"</span><span class="p">),</span>
                 <span class="n">dim</span><span class="p">,</span>
-                <span class="n">resolution</span><span class="o">=</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"resolution"</span><span class="p">,</span> <span class="kc">None</span><span class="p">),</span>
+                <span class="n">resolution</span><span class="o">=</span><span class="n">resolution</span><span class="p">,</span>
                 <span class="n">voronoi_jitter</span><span class="o">=</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"voronoi_jitter"</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">),</span>
                 <span class="n">out_channels</span><span class="o">=</span><span class="n">out_channels</span><span class="p">,</span>
             <span class="p">)</span>
@@ -1124,7 +881,7 @@ window.runMermaid = runMermaid;</script>
 
         <span class="c1"># Input convolution (from latent)</span>
         <span class="n">block_in</span> <span class="o">=</span> <span class="n">channels</span> <span class="o">*</span> <span class="n">channels_mult</span><span class="p">[</span><span class="bp">self</span><span class="o">.</span><span class="n">num_resolutions</span> <span class="o">-</span> <span class="mi">1</span><span class="p">]</span>
-        <span class="n">curr_res</span> <span class="o">=</span> <span class="p">(</span><span class="n">resolution</span> <span class="o">//</span> <span class="n">patch_size</span><span class="p">)</span> <span class="o">//</span> <span class="mi">2</span> <span class="o">**</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">num_resolutions</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span>
+        <span class="n">curr_res</span> <span class="o">=</span> <span class="p">(</span><span class="n">resolution</span> <span class="o">//</span> <span class="n">patch_size</span><span class="p">)</span> <span class="o">//</span> <span class="mi">2</span><span class="o">**</span><span class="bp">self</span><span class="o">.</span><span class="n">num_upsamples</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">conv_in</span> <span class="o">=</span> <span class="n">get_conv</span><span class="p">(</span><span class="n">dim</span><span class="p">,</span> <span class="n">z_channels</span><span class="p">,</span> <span class="n">block_in</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">1</span><span class="p">)</span>
 
         <span class="c1"># Middle blocks (always present in decoder)</span>
@@ -1191,17 +948,6 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">z</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch z_channels *spatial_compressed"</span><span class="p">]</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"batch channels *spatial"</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Decode latent representation to output.</span>
-
-<span class="sd">        Args:</span>
-<span class="sd">            z: Latent tensor</span>
-
-<span class="sd">        Returns:</span>
-<span class="sd">            Reconstructed output tensor</span>
-<span class="sd">        """</span>
-        <span class="c1"># Note: channels_last conversion removed - it confuses torch.compile</span>
-        <span class="c1"># Use model.to(memory_format=torch.channels_last_3d) at model level instead</span>
-
         <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">conv_in</span><span class="p">(</span><span class="n">z</span><span class="p">)</span>
 
         <span class="c1"># Middle blocks</span>
@@ -1227,11 +973,6 @@ window.runMermaid = runMermaid;</script>
             <span class="n">h</span> <span class="o">=</span> <span class="n">nonlinearity</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
         <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">conv_out</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
 
-        <span class="c1"># Apply decompression (if any) then convert to contiguous.</span>
-        <span class="c1"># We convert to contiguous here because this is the FINAL model output</span>
-        <span class="c1"># that users will receive. Unlike the Encoder output (which stays in</span>
-        <span class="c1"># channels_last_3d for the decoder), the Decoder output should be in</span>
-        <span class="c1"># standard contiguous format for user convenience and compatibility.</span>
         <span class="n">h</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">decompressor</span><span class="p">(</span><span class="n">h</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dim</span> <span class="o">==</span> <span class="mi">3</span><span class="p">:</span>
             <span class="n">h</span> <span class="o">=</span> <span class="n">h</span><span class="o">.</span><span class="n">contiguous</span><span class="p">()</span>

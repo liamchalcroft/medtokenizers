@@ -446,12 +446,7 @@ window.runMermaid = runMermaid;</script>
            <div itemprop="articleBody">
              
   <h1>Source code for medtokenizers.modules.utils</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Utility functions for medtokenizers modules.</span>
-
-<span class="sd">This module provides foundational building blocks used across the tokenization</span>
-<span class="sd">pipeline, including differentiable rounding, numerical utilities, and</span>
-<span class="sd">normalization layers.</span>
-<span class="sd">"""</span>
+<span></span><span class="sd">"""Small shared helpers: compile-safe type checking, STE rounding, entropy, norms."""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
@@ -518,167 +513,42 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">_RoundSTE</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">autograd</span><span class="o">.</span><span class="n">Function</span><span class="p">):</span>
-<span class="w">    </span><span class="sd">"""Straight-Through Estimator for rounding with AMP-safe gradients.</span>
-
-<span class="sd">    The straight-through estimator (STE) is a cornerstone technique for training</span>
-<span class="sd">    discrete representations. It solves a fundamental problem: rounding is</span>
-<span class="sd">    non-differentiable (gradient is zero almost everywhere), yet we need</span>
-<span class="sd">    gradients to flow through quantization during backpropagation.</span>
-
-<span class="sd">    The STE Solution</span>
-<span class="sd">    ----------------</span>
-<span class="sd">    Forward pass: y = round(x)  [discrete output]</span>
-<span class="sd">    Backward pass: dy/dx = 1    [pretend rounding was identity]</span>
-
-<span class="sd">    This "lie" works remarkably well in practice because:</span>
-<span class="sd">    1. The gradient direction is preserved (sign of error is correct)</span>
-<span class="sd">    2. Small input changes still produce proportional gradient signals</span>
-<span class="sd">    3. The network learns to produce inputs that round to good codes</span>
-
-<span class="sd">    AMP Stability</span>
-<span class="sd">    -------------</span>
-<span class="sd">    Under automatic mixed precision (float16), gradients can explode due to</span>
-<span class="sd">    the limited dynamic range. This implementation clips gradients to prevent</span>
-<span class="sd">    NaN/Inf propagation during training.</span>
-
-<span class="sd">    References:</span>
-<span class="sd">        Bengio et al. "Estimating or Propagating Gradients Through Stochastic</span>
-<span class="sd">        Neurons for Conditional Computation" (2013)</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""Round in the forward pass; identity gradient (clamped to +-1e4) backward."""</span>
 
     <span class="nd">@staticmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Round input to nearest integer."""</span>
         <span class="k">return</span> <span class="n">x</span><span class="o">.</span><span class="n">round</span><span class="p">()</span>
 
     <span class="nd">@staticmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">backward</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span> <span class="n">grad_output</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Pass gradients through with clipping for AMP stability.</span>
-
-<span class="sd">        Clipping bounds are set to ±1e4 which is well within float16 range</span>
-<span class="sd">        (max ~65504) while being large enough to not impede normal training.</span>
-<span class="sd">        """</span>
         <span class="k">return</span> <span class="n">grad_output</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="o">-</span><span class="mf">1e4</span><span class="p">,</span> <span class="mf">1e4</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">round_ste</span><span class="p">(</span><span class="n">z</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Round tensor with straight-through gradient estimator.</span>
-
-<span class="sd">    This is the primary quantization primitive used by FSQ and related methods.</span>
-<span class="sd">    During forward pass, values are rounded to nearest integers. During backward</span>
-<span class="sd">    pass, gradients flow through unchanged (identity gradient).</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        z: Input tensor of any shape. Values will be rounded to nearest integer.</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Rounded tensor with same shape and dtype as input. Gradients will</span>
-<span class="sd">        flow through as if this operation were the identity function.</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; x = torch.tensor([1.2, 2.7, -0.3], requires_grad=True)</span>
-<span class="sd">        &gt;&gt;&gt; y = round_ste(x)  # tensor([1., 3., -0.])</span>
-<span class="sd">        &gt;&gt;&gt; y.sum().backward()</span>
-<span class="sd">        &gt;&gt;&gt; x.grad  # tensor([1., 1., 1.]) -- gradient is 1 everywhere (STE)</span>
-
-<span class="sd">    Note:</span>
-<span class="sd">        For numerical stability under AMP, gradients are clipped to ±1e4.</span>
-<span class="sd">        This prevents overflow in float16 while preserving gradient direction.</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""``round(z)`` with a straight-through (identity) gradient."""</span>
     <span class="k">return</span> <span class="n">_RoundSTE</span><span class="o">.</span><span class="n">apply</span><span class="p">(</span><span class="n">z</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">log</span><span class="p">(</span><span class="n">t</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span> <span class="o">=</span> <span class="mf">1e-5</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Numerically stable logarithm with floor clamping.</span>
-
-<span class="sd">    Prevents log(0) = -inf by clamping input to minimum epsilon value.</span>
-<span class="sd">    Essential for entropy computations where probabilities may be zero.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        t: Input tensor (typically probabilities in [0, 1])</span>
-<span class="sd">        eps: Minimum value to clamp to before log. Default 1e-5.</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        log(max(t, eps)) - safe logarithm of input</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""``log(max(t, eps))``."""</span>
     <span class="k">return</span> <span class="n">t</span><span class="o">.</span><span class="n">clamp</span><span class="p">(</span><span class="nb">min</span><span class="o">=</span><span class="n">eps</span><span class="p">)</span><span class="o">.</span><span class="n">log</span><span class="p">()</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">entropy</span><span class="p">(</span><span class="n">prob</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="s2">"... K"</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Compute Shannon entropy of probability distribution.</span>
-
-<span class="sd">    H(p) = -Σ p_i * log(p_i)</span>
-
-<span class="sd">    Used in codebook utilization metrics and entropy-regularized quantization.</span>
-<span class="sd">    Higher entropy indicates more uniform codebook usage.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        prob: Probability distribution over last dimension. Should sum to 1.</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        Entropy value(s) with last dimension reduced.</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; p_uniform = torch.tensor([0.25, 0.25, 0.25, 0.25])</span>
-<span class="sd">        &gt;&gt;&gt; entropy(p_uniform)  # Maximum entropy</span>
-<span class="sd">        tensor(1.3863)</span>
-<span class="sd">        &gt;&gt;&gt; p_peaked = torch.tensor([0.97, 0.01, 0.01, 0.01])</span>
-<span class="sd">        &gt;&gt;&gt; entropy(p_peaked)  # Low entropy</span>
-<span class="sd">        tensor(0.1545)</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""Shannon entropy (nats) over the last dimension."""</span>
     <span class="k">return</span> <span class="p">(</span><span class="o">-</span><span class="n">prob</span> <span class="o">*</span> <span class="n">log</span><span class="p">(</span><span class="n">prob</span><span class="p">))</span><span class="o">.</span><span class="n">sum</span><span class="p">(</span><span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">nonlinearity</span><span class="p">(</span><span class="n">x</span><span class="p">:</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">Float</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Swish/SiLU activation function: x * sigmoid(x).</span>
-
-<span class="sd">    The Swish activation (also called SiLU) provides smooth, non-monotonic</span>
-<span class="sd">    activation that often outperforms ReLU in deep networks. It's self-gated,</span>
-<span class="sd">    meaning the input modulates its own activation.</span>
-
-<span class="sd">    Properties:</span>
-<span class="sd">    - Smooth and differentiable everywhere</span>
-<span class="sd">    - Non-monotonic (has a global minimum at x ≈ -1.28)</span>
-<span class="sd">    - Unbounded above, bounded below (min ≈ -0.28)</span>
-<span class="sd">    - Approximately linear for large positive x</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        x: Input tensor of any shape</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        x * sigmoid(x), same shape as input</span>
-
-<span class="sd">    Note:</span>
-<span class="sd">        Uses F.silu() which has optimized CUDA kernels and enables</span>
-<span class="sd">        better fusion with torch.compile().</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""SiLU activation."""</span>
     <span class="k">return</span> <span class="n">F</span><span class="o">.</span><span class="n">silu</span><span class="p">(</span><span class="n">x</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="Normalize">
 <a class="viewcode-back" href="../../../api/quantizers.html#medtokenizers.Normalize">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">Normalize</span><span class="p">(</span><span class="n">in_channels</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">num_groups</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">32</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">nn</span><span class="o">.</span><span class="n">GroupNorm</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Create GroupNorm layer with automatic group count adjustment.</span>
-
-<span class="sd">    GroupNorm normalizes over groups of channels, providing batch-size</span>
-<span class="sd">    independent normalization. This is crucial for medical imaging where</span>
-<span class="sd">    batch sizes are often 1-2 due to large 3D volumes.</span>
-
-<span class="sd">    The function automatically adjusts num_groups to be a divisor of</span>
-<span class="sd">    in_channels, ensuring valid GroupNorm configuration.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        in_channels: Number of input channels</span>
-<span class="sd">        num_groups: Target number of groups (will be reduced if needed)</span>
-
-<span class="sd">    Returns:</span>
-<span class="sd">        GroupNorm layer with adjusted num_groups</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; norm = Normalize(64)   # 32 groups of 2 channels each</span>
-<span class="sd">        &gt;&gt;&gt; norm = Normalize(48)   # Adjusted to 16 groups of 3 channels</span>
-<span class="sd">        &gt;&gt;&gt; norm = Normalize(17)   # Adjusted to 1 group (17 is prime)</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""GroupNorm(eps=1e-6) with the largest group count &lt;= ``num_groups`` that</span>
+<span class="sd">    divides ``in_channels``."""</span>
     <span class="n">num_groups</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="n">num_groups</span><span class="p">,</span> <span class="n">in_channels</span><span class="p">)</span>
     <span class="k">while</span> <span class="n">in_channels</span> <span class="o">%</span> <span class="n">num_groups</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">:</span>
         <span class="n">num_groups</span> <span class="o">-=</span> <span class="mi">1</span>
@@ -694,25 +564,8 @@ window.runMermaid = runMermaid;</script>
     <span class="n">expected_channels</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
     <span class="n">name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="s2">"encode"</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Validate input tensor shape, dtype, and properties at API boundaries.</span>
-
-<span class="sd">    Provides clear, actionable error messages for common mistakes. Use this</span>
-<span class="sd">    at encode/decode entry points to fail fast with helpful diagnostics.</span>
-
-<span class="sd">    Args:</span>
-<span class="sd">        x: Input tensor to validate</span>
-<span class="sd">        expected_dim: Expected spatial dimensionality (2 or 3)</span>
-<span class="sd">        expected_channels: Expected number of input channels</span>
-<span class="sd">        name: Name of the calling method (for error messages)</span>
-
-<span class="sd">    Raises:</span>
-<span class="sd">        TypeError: If x is not a tensor or has wrong dtype</span>
-<span class="sd">        ValueError: If x has wrong shape, dimensions, or contains NaN/Inf</span>
-
-<span class="sd">    Example:</span>
-<span class="sd">        &gt;&gt;&gt; validate_tensor_input(x, expected_dim=3, expected_channels=1, name="encode")</span>
-<span class="sd">        &gt;&gt;&gt; # Raises ValueError if x is not (B, 1, H, W, D) floating point tensor</span>
-<span class="sd">    """</span>
+<span class="w">    </span><span class="sd">"""Raise ``TypeError``/``ValueError`` unless ``x`` is a finite floating-point</span>
+<span class="sd">    ``(B, expected_channels, *spatial)`` tensor with ``expected_dim`` spatial axes."""</span>
     <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">):</span>
         <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">() expected torch.Tensor, got </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">. "</span>
@@ -744,15 +597,11 @@ window.runMermaid = runMermaid;</script>
             <span class="sa">f</span><span class="s2">"got </span><span class="si">{</span><span class="n">actual_channels</span><span class="si">}</span><span class="s2">. Check your model's in_channels parameter."</span>
         <span class="p">)</span>
 
-    <span class="c1"># Check for NaN/Inf</span>
-    <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">isnan</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
+    <span class="c1"># One reduction (and one host sync) for both checks.</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">all</span><span class="p">():</span>
+        <span class="n">kind</span> <span class="o">=</span> <span class="s2">"NaN"</span> <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">isnan</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">()</span> <span class="k">else</span> <span class="s2">"Inf"</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">() received input containing NaN values. "</span>
-            <span class="s2">"Check your data preprocessing pipeline."</span>
-        <span class="p">)</span>
-    <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">isinf</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="o">.</span><span class="n">any</span><span class="p">():</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">() received input containing Inf values. "</span>
+            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">() received input containing </span><span class="si">{</span><span class="n">kind</span><span class="si">}</span><span class="s2"> values. "</span>
             <span class="s2">"Check your data preprocessing pipeline."</span>
         <span class="p">)</span>
 </pre></div>

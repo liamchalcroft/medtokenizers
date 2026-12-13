@@ -596,8 +596,14 @@ window.runMermaid = runMermaid;</script>
     <span class="n">np_dtype</span> <span class="o">=</span> <span class="n">INDICES_DTYPE</span> <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="s2">"int16"</span> <span class="k">else</span> <span class="n">np</span><span class="o">.</span><span class="n">int32</span>
     <span class="n">indices</span> <span class="o">=</span> <span class="n">indices</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np_dtype</span><span class="p">)</span>
 
-    <span class="n">np</span><span class="o">.</span><span class="n">savez_compressed</span><span class="p">(</span><span class="n">save_path</span><span class="o">.</span><span class="n">with_suffix</span><span class="p">(</span><span class="s2">".npz"</span><span class="p">),</span> <span class="n">indices</span><span class="o">=</span><span class="n">indices</span><span class="p">)</span></div>
+    <span class="n">np</span><span class="o">.</span><span class="n">savez_compressed</span><span class="p">(</span><span class="n">_npz_path</span><span class="p">(</span><span class="n">save_path</span><span class="p">),</span> <span class="n">indices</span><span class="o">=</span><span class="n">indices</span><span class="p">)</span></div>
 
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_npz_path</span><span class="p">(</span><span class="n">path</span><span class="p">:</span> <span class="n">Path</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Path</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Append ``.npz`` unless present; ``with_suffix`` would turn</span>
+<span class="sd">    ``sub-01_ses.1`` into ``sub-01_ses.npz``."""</span>
+    <span class="k">return</span> <span class="n">path</span> <span class="k">if</span> <span class="n">path</span><span class="o">.</span><span class="n">suffix</span> <span class="o">==</span> <span class="s2">".npz"</span> <span class="k">else</span> <span class="n">path</span><span class="o">.</span><span class="n">with_name</span><span class="p">(</span><span class="n">path</span><span class="o">.</span><span class="n">name</span> <span class="o">+</span> <span class="s2">".npz"</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="load_indices">
@@ -661,7 +667,7 @@ window.runMermaid = runMermaid;</script>
     <span class="n">np_dtype</span> <span class="o">=</span> <span class="n">LATENTS_DTYPE</span> <span class="k">if</span> <span class="n">dtype</span> <span class="o">==</span> <span class="s2">"float16"</span> <span class="k">else</span> <span class="n">np</span><span class="o">.</span><span class="n">float32</span>
     <span class="n">latents</span> <span class="o">=</span> <span class="n">latents</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np_dtype</span><span class="p">)</span>
 
-    <span class="n">np</span><span class="o">.</span><span class="n">savez_compressed</span><span class="p">(</span><span class="n">save_path</span><span class="o">.</span><span class="n">with_suffix</span><span class="p">(</span><span class="s2">".npz"</span><span class="p">),</span> <span class="n">latents</span><span class="o">=</span><span class="n">latents</span><span class="p">)</span></div>
+    <span class="n">np</span><span class="o">.</span><span class="n">savez_compressed</span><span class="p">(</span><span class="n">_npz_path</span><span class="p">(</span><span class="n">save_path</span><span class="p">),</span> <span class="n">latents</span><span class="o">=</span><span class="n">latents</span><span class="p">)</span></div>
 
 
 
