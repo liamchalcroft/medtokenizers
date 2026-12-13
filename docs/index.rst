@@ -11,7 +11,7 @@ Ecosystem
 ``medtokenizers`` is one of three packages that together form a toolkit for
 generative modeling of medical images:
 
-- `medrs <https://github.com/liamchalcroft/med-rs>`_ -- fast medical-image I/O (NIfTI/DICOM) and preprocessing primitives.
+- `medrs <https://github.com/liamchalcroft/med-rs>`_ -- fast medical-image I/O (NIfTI, plus its own chunked ``.jvol`` format) and preprocessing primitives.
 - ``medtokenizers`` -- continuous and discrete tokenizers that compress 2D/3D scans into latents or token grids *(this package)*.
 - `medlatents <https://github.com/liamchalcroft/medlatents>`_ -- generative models (autoregressive, MaskGIT, diffusion, flow matching, Bayesian flow) that learn over those tokens.
 

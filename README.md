@@ -1,5 +1,6 @@
 # medtokenizers
 
+[![PyPI](https://img.shields.io/pypi/v/medtokenizers.svg)](https://pypi.org/project/medtokenizers/)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.07713-b31b1b.svg)](https://arxiv.org/abs/2608.07713)
 
 `medtokenizers` compresses 2D and 3D medical images into latents or discrete
@@ -199,7 +200,7 @@ No pretrained checkpoints ship with this repository.
 `medtokenizers` is one of three packages:
 
 - [medrs](https://github.com/liamchalcroft/med-rs): medical-image I/O
-  (NIfTI/DICOM) and preprocessing primitives.
+  (NIfTI, plus its own chunked `.jvol` format) and preprocessing primitives.
 - [medtokenizers](https://github.com/liamchalcroft/medtokenizers): tokenizers
   that compress scans into latents or token grids *(this package)*.
 - [medlatents](https://github.com/liamchalcroft/medlatents): generative models
@@ -225,11 +226,13 @@ community standards.
 
 ```bibtex
 @inproceedings{chalcroft2026tokenizer,
-  title     = {Tokenizer--Generator Coupling in Medical Image Generation},
-  author    = {Chalcroft, Liam},
-  booktitle = {Advances in Neural Information Processing Systems},
-  year      = {2026},
-  note      = {arXiv:2608.07713}
+  title         = {Tokenizer-Generator Coupling in Medical Image Generation},
+  author        = {Chalcroft, Liam},
+  booktitle     = {Advances in Neural Information Processing Systems},
+  year          = {2026},
+  eprint        = {2608.07713},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CV}
 }
 
 @software{chalcroft_medtokenizers,
