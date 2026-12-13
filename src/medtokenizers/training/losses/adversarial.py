@@ -26,61 +26,54 @@ class Adversarial(nn.Module):
         real_logits: list[Float[torch.Tensor, "..."]],
         fake_logits: list[Float[torch.Tensor, "..."]],
     ) -> Float[torch.Tensor, ""]:
+        if not real_logits or not fake_logits:
+            # Inputs smaller than the discriminator's receptive field give no scales.
+            return _zero_like_any(real_logits, fake_logits)
         if self.loss_type == "hinge":
-            real_loss = torch.stack(
-                [F.relu(1.0 - r).mean() for r in real_logits]
-            ).sum() / len(real_logits)
-            fake_loss = torch.stack(
-                [F.relu(1.0 + f).mean() for f in fake_logits]
-            ).sum() / len(fake_logits)
-            return real_loss + fake_loss
-
+            real_term, fake_term = (
+                (lambda r: F.relu(1.0 - r)),
+                (lambda f: F.relu(1.0 + f)),
+            )
         elif self.loss_type == "non_saturating":
-            real_loss = torch.stack(
-                [F.softplus(-r).mean() for r in real_logits]
-            ).sum() / len(real_logits)
-            fake_loss = torch.stack(
-                [F.softplus(f).mean() for f in fake_logits]
-            ).sum() / len(fake_logits)
-            return real_loss + fake_loss
-
+            real_term, fake_term = (lambda r: F.softplus(-r)), F.softplus
         else:  # vanilla
-            real_loss = torch.stack(
-                [
-                    F.binary_cross_entropy_with_logits(r, torch.ones_like(r))
-                    for r in real_logits
-                ]
-            ).sum() / len(real_logits)
-            fake_loss = torch.stack(
-                [
-                    F.binary_cross_entropy_with_logits(f, torch.zeros_like(f))
-                    for f in fake_logits
-                ]
-            ).sum() / len(fake_logits)
-            return real_loss + fake_loss
+            real_term = lambda r: F.binary_cross_entropy_with_logits(  # noqa: E731
+                r, torch.ones_like(r), reduction="none"
+            )
+            fake_term = lambda f: F.binary_cross_entropy_with_logits(  # noqa: E731
+                f, torch.zeros_like(f), reduction="none"
+            )
+        return _mean_over_scales(real_term, real_logits) + _mean_over_scales(
+            fake_term, fake_logits
+        )
 
     @jaxtyped_compile_safe(beartype)
     def generator_loss(
         self,
         fake_logits: list[Float[torch.Tensor, "..."]],
     ) -> Float[torch.Tensor, ""]:
+        if not fake_logits:
+            return _zero_like_any(fake_logits)
         if self.loss_type == "hinge":
-            return -torch.stack([f.mean() for f in fake_logits]).sum() / len(
-                fake_logits
-            )
+            return _mean_over_scales(torch.neg, fake_logits)
+        if self.loss_type == "non_saturating":
+            return _mean_over_scales(lambda f: F.softplus(-f), fake_logits)
+        return _mean_over_scales(
+            lambda f: F.binary_cross_entropy_with_logits(
+                f, torch.ones_like(f), reduction="none"
+            ),
+            fake_logits,
+        )
 
-        elif self.loss_type == "non_saturating":
-            return torch.stack(
-                [F.softplus(-f).mean() for f in fake_logits]
-            ).sum() / len(fake_logits)
 
-        else:  # vanilla
-            return torch.stack(
-                [
-                    F.binary_cross_entropy_with_logits(f, torch.ones_like(f))
-                    for f in fake_logits
-                ]
-            ).sum() / len(fake_logits)
+def _mean_over_scales(term, logits: list[torch.Tensor]) -> torch.Tensor:
+    """Mean over discriminator scales of the per-scale mean of ``term(logits)``."""
+    return torch.stack([term(x).mean() for x in logits]).mean()
+
+
+def _zero_like_any(*logit_lists: list[torch.Tensor]) -> torch.Tensor:
+    device = next((seq[0].device for seq in logit_lists if seq), None)
+    return torch.zeros((), device=device)
 
 
 class R1Penalty(nn.Module):
@@ -131,6 +124,8 @@ class LeCAM(nn.Module):
         real_logits: list[Float[torch.Tensor, "..."]],
         fake_logits: list[Float[torch.Tensor, "..."]],
     ) -> Float[torch.Tensor, ""]:
+        if not real_logits or not fake_logits:
+            return _zero_like_any(real_logits, fake_logits)
         real_mean = torch.stack([r.mean() for r in real_logits]).mean()
         fake_mean = torch.stack([f.mean() for f in fake_logits]).mean()
         self.real_mean.lerp_(real_mean.detach(), 1 - self.decay)

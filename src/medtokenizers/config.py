@@ -19,6 +19,18 @@ from pathlib import Path
 from typing import Optional
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    value = value.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name}={value!r} is not a boolean")
+
+
 @dataclass
 class Config:
     """Configuration for medtokenizers.
@@ -49,8 +61,8 @@ class Config:
         return cls(
             wandb_entity=os.getenv("WANDB_ENTITY"),
             wandb_project=os.getenv("WANDB_PROJECT", "medtokenizers"),
-            allow_tf32=os.getenv("ALLOW_TF32", "true").lower() == "true",
-            channels_last=os.getenv("CHANNELS_LAST", "true").lower() == "true",
+            allow_tf32=_env_bool("ALLOW_TF32", True),
+            channels_last=_env_bool("CHANNELS_LAST", True),
         )
 
     def validate(self) -> bool:

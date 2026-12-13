@@ -143,7 +143,13 @@ def save_indices(
     np_dtype = INDICES_DTYPE if dtype == "int16" else np.int32
     indices = indices.astype(np_dtype)
 
-    np.savez_compressed(save_path.with_suffix(".npz"), indices=indices)
+    np.savez_compressed(_npz_path(save_path), indices=indices)
+
+
+def _npz_path(path: Path) -> Path:
+    """Append ``.npz`` unless present; ``with_suffix`` would turn
+    ``sub-01_ses.1`` into ``sub-01_ses.npz``."""
+    return path if path.suffix == ".npz" else path.with_name(path.name + ".npz")
 
 
 def load_indices(
@@ -202,7 +208,7 @@ def save_latents(
     np_dtype = LATENTS_DTYPE if dtype == "float16" else np.float32
     latents = latents.astype(np_dtype)
 
-    np.savez_compressed(save_path.with_suffix(".npz"), latents=latents)
+    np.savez_compressed(_npz_path(save_path), latents=latents)
 
 
 def load_latents(

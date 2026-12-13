@@ -9,6 +9,7 @@ This demonstrates:
 """
 
 import torch
+from accelerate import Accelerator
 from torch.utils.data import DataLoader, TensorDataset
 
 from medtokenizers.networks import DiscreteTokenizer
@@ -88,10 +89,11 @@ def main():
     print("\n[4/5] Creating callbacks...")
     callbacks = [
         Logger(print_every=10),
-        EarlyStopping(patience=10, min_delta=0.001, monitor="val_loss"),
+        # Combined reports its total as "total", so validation logs "val_total".
+        EarlyStopping(patience=10, min_delta=0.001, monitor="val_total"),
         Checkpoint(
-            filepath="checkpoints/model_best.pt",
-            monitor="val_loss",
+            filepath="checkpoints/model_best",
+            monitor="val_total",
             save_best_only=True,
             mode="min",
             verbose=True,
@@ -104,9 +106,8 @@ def main():
     trainer = Trainer(
         model=model,
         optimizer=optimizer,
+        accelerator=Accelerator(),
         loss_fn=loss_fn,
-        device=device,
-        mixed_precision=torch.cuda.is_available(),  # Use AMP if CUDA available
         gradient_accumulation_steps=2,
         max_grad_norm=1.0,
         callbacks=callbacks,
@@ -128,7 +129,7 @@ def main():
     print("=" * 80)
 
     # Save final model
-    final_checkpoint_path = "checkpoints/model_final.pt"
+    final_checkpoint_path = "checkpoints/model_final"
     trainer.save_checkpoint(final_checkpoint_path)
     print(f"\nFinal checkpoint saved to: {final_checkpoint_path}")
 

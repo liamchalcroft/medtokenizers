@@ -61,7 +61,7 @@ def test_fsq_rejects_incorrect_embedding_dim(
     quantizer = FSQuantizer(levels=[2, 2, 2], embedding_dim=3)
     x = torch.randn(batch_size, 2, *spatial_dims_2d)
 
-    with pytest.raises(AssertionError):
+    with pytest.raises(ValueError, match="embedding_dim"):
         quantizer(x)
 
 
@@ -96,7 +96,7 @@ def test_lfq_quantizes_contiguously(
 ) -> None:
     # All quantizers now return (codes, loss, indices) consistently
     quantizer = LFQuantizer(
-        codebook_size=16,
+        codebook_size=8,
         codebook_dim=channels,
         num_codebooks=2,
         entropy_loss=False,

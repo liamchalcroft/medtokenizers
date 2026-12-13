@@ -809,7 +809,6 @@ def main():
 
     # Create Accelerator for mixed precision, device management, and W&B logging
     accelerator = Accelerator(
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
         log_with="wandb",
         mixed_precision="bf16" if args.mixed_precision else "no",
     )

@@ -38,6 +38,7 @@ from medtokenizers.evaluation.metrics import (
     compute_all_metrics,
     compute_compression_ratio,
 )
+from medtokenizers.modules.quant import ResidualFSQuantizer
 from medtokenizers.networks import ContinuousTokenizer, DiscreteTokenizer
 
 if TYPE_CHECKING:
@@ -109,34 +110,22 @@ class TokenizerEvaluator:
         self.use_amp = use_amp
 
         # Determine tokenizer type
-        self.is_discrete = isinstance(model, DiscreteTokenizer)
+        # Discrete tokenizers (DiscreteTokenizer, TiTokTokenizer) carry a quantizer
+        # and encode() to (indices, codes, loss).
+        self.is_discrete = hasattr(model, "quantizer")
 
         # Get codebook size for discrete tokenizers
         self.codebook_size: int | None = None
         if self.is_discrete:
             self.codebook_size = self._get_codebook_size()
 
-    def _get_codebook_size(self) -> int | None:
-        """Extract codebook size from discrete tokenizer."""
+    def _get_codebook_size(self) -> int:
+        """Number of values a single index can take."""
         quantizer = self.model.quantizer
-
-        num_embeddings = getattr(quantizer, "num_embeddings", None)
-        if num_embeddings is not None:
-            return int(num_embeddings)
-
-        codebook_size = getattr(quantizer, "codebook_size", None)
-        if codebook_size is not None:
-            return int(codebook_size)
-
-        get_codebook_size = getattr(quantizer, "get_codebook_size", None)
-        if callable(get_codebook_size):
-            return int(get_codebook_size())
-
-        levels = getattr(quantizer, "levels", None)
-        if levels is not None:
-            return int(np.prod(levels))
-
-        return None
+        if isinstance(quantizer, ResidualFSQuantizer):
+            # Each index addresses one stage's codebook, not the joint K**N space.
+            return int(quantizer.layers[0].codebook_size)
+        return int(quantizer.get_codebook_size())
 
     @contextmanager
     def _evaluation_context(self) -> Generator[None, None, None]:
@@ -348,7 +337,9 @@ class TokenizerEvaluator:
             images = batch[0]
             mask = batch[1] if len(batch) > 1 else None
         elif isinstance(batch, dict):
-            images = batch.get("image") or batch.get("images")
+            images = batch.get("image")
+            if images is None:
+                images = batch.get("images")
             if images is None:
                 raise ValueError("Dict batch must contain 'image' or 'images' key")
             mask = batch.get("mask")

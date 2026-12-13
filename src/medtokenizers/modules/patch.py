@@ -8,7 +8,12 @@
 # SpatialCompressor/SpatialDecompressor are adapted from cosmos_tokenizer/modules/patching.py.
 # The Voronoi tiling path is an original addition.
 # See THIRD_PARTY_NOTICES.md for details.
-"""Spatial compression modules for handling wavelet, rearrange, and Voronoi tilings."""
+"""Fixed (non-learned) spatial-to-channel compression.
+
+``patch_method`` is ``"haar"`` (multi-level Haar DWT), ``"rearrange"`` (space to
+depth) or ``"voronoi"`` (resample cells with jittered boundaries to
+``patch_size`` voxels; needs the exact input ``resolution``).
+"""
 
 import math
 
@@ -221,7 +226,9 @@ class SpatialCompressor(SpatialCompressorBase):
                     align_corners=False,
                 )
                 patches.append(patch)
-        patches = torch.stack(patches, dim=2).view(
+        # Cells vary fastest in the last axis so that the decompressor's
+        # (c, p, grid) view of the channels recovers each cell.
+        patches = torch.stack(patches, dim=-1).reshape(
             b, c, self.patch_size**self.dim, num_y, num_x
         )
         return rearrange(patches, "b c p hy hx -> b (c p) hy hx")
@@ -262,7 +269,7 @@ class SpatialCompressor(SpatialCompressorBase):
                     )
                     patch = patch.permute(0, 1, 3, 4, 2)
                     patches.append(patch)
-        patches = torch.stack(patches, dim=2).view(
+        patches = torch.stack(patches, dim=-1).reshape(
             b, c, self.patch_size**self.dim, num_y, num_x, num_z
         )
         return rearrange(patches, "b c p hy hx hz -> b (c p) hy hx hz")

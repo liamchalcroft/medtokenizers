@@ -83,7 +83,11 @@ def resample_to_spacing(
     # Calculate target size
     src_size = np.array(volume.shape[2:])
     zoom_factors = np.array(src_spacing) / np.array(tgt_spacing)
-    tgt_size = (src_size * zoom_factors).astype(int)
+    tgt_size = np.round(src_size * zoom_factors).astype(int)
+    if np.array_equal(tgt_size, src_size) and np.allclose(
+        src_spacing, tgt_spacing, rtol=1e-4
+    ):
+        return volume
 
     # Resample
     resampled = nnf.interpolate(
@@ -201,6 +205,7 @@ def save_nifti(
     volume: Union[np.ndarray, torch.Tensor],
     path: Union[str, Path],
     spacing: Optional[tuple[float, float, float]] = None,
+    reference_path: Optional[Union[str, Path]] = None,
 ) -> None:
     """Save a volume as a NIfTI file.
 
@@ -210,7 +215,8 @@ def save_nifti(
     Args:
         volume: Volume data (numpy array or torch tensor)
         path: Output path
-        spacing: Voxel spacing (optional)
+        spacing: Voxel spacing; ignored if ``reference_path`` is given
+        reference_path: NIfTI whose affine (spacing, origin, orientation) is copied
     """
     import nibabel as nib
 
@@ -221,11 +227,10 @@ def save_nifti(
     while volume.ndim > 3:
         volume = volume.squeeze(0)
 
-    # Create affine matrix from spacing
-    if spacing is None:
-        spacing = (1.0, 1.0, 1.0)
-
-    affine = np.diag([*spacing, 1.0]).astype(np.float32)
+    if reference_path is not None:
+        affine = np.asarray(medrs.load(str(reference_path)).affine, dtype=np.float64)
+    else:
+        affine = np.diag([*(spacing or (1.0, 1.0, 1.0)), 1.0]).astype(np.float64)
 
     nib.save(nib.Nifti1Image(volume.astype(np.float32), affine), str(path))
 

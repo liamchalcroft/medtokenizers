@@ -274,7 +274,6 @@ def main():
         mixed_precision = "fp16"
 
     accelerator = Accelerator(
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
         log_with="wandb",
         mixed_precision=mixed_precision,
     )
@@ -609,7 +608,7 @@ def parse_args():
     parser.add_argument("--levels", nargs="+", type=int, default=[8, 5, 5, 5])
     parser.add_argument("--num_embeddings", type=int, default=1024)
     parser.add_argument("--beta", type=float, default=0.25)
-    parser.add_argument("--codebook_dim", type=int, default=256)
+    parser.add_argument("--codebook_dim", type=int, default=12)
     parser.add_argument("--codebook_size", type=int, default=4096)
     parser.add_argument("--entropy_loss_weight", type=float, default=0.1)
     parser.add_argument("--commitment_loss_weight", type=float, default=0.25)
