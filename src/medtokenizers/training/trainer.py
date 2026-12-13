@@ -102,9 +102,10 @@ class Trainer:
         self.loss_fn = loss_fn or Combined()
         self.gradient_accumulation_steps = gradient_accumulation_steps
         self.max_grad_norm = max_grad_norm
-        self.callbacks = callbacks or [Logger()]
+        self.callbacks = callbacks if callbacks is not None else [Logger()]
         self.channels_last = channels_last
-        self.loss_config = loss_config or LossConfig()
+        # Only applied when given: the default would zero CombinedPerceptual's weights.
+        self.loss_config = loss_config
         self.scheduler = scheduler
         self.warmup_scheduler = warmup_scheduler
         self.warmup_steps = warmup_steps
@@ -115,7 +116,14 @@ class Trainer:
         self.model_ema_decay = model_ema_decay
         self._ema_state: Optional[dict[str, torch.Tensor]] = None
 
+        if getattr(accelerator, "gradient_accumulation_steps", 1) != 1:
+            raise ValueError(
+                "Pass gradient_accumulation_steps to Trainer, not to Accelerator: "
+                "accelerator.backward() would divide the loss a second time."
+            )
+
         self.current_epoch = 0
+        self.resumed_metrics: dict = {}
         self.stop_training = False
         self.nan_tracker = NaNTracker(threshold=nan_threshold)
         self.train_logger = MetricsLogger(accelerator=accelerator, prefix="train/")
@@ -322,6 +330,9 @@ class Trainer:
 
         if not getattr(self.loss_fn, "has_discriminator", False):
             return 0.0, {}
+        start_iter = getattr(self.loss_fn, "discriminator_start_iter", 0)
+        if getattr(self.loss_fn, "iteration", 0) < start_iter:
+            return 0.0, {}
 
         self.disc_optimizer.zero_grad(set_to_none=True)
 
@@ -464,11 +475,6 @@ class Trainer:
             resume: Optional checkpoint directory path to resume from
             max_val_batches: Optional maximum batches for validation (None = full dataset)
         """
-        if resume is not None:
-            self.load_checkpoint(resume)
-
-        # Prepare model, optimizer, dataloaders, schedulers
-        # This is the ONLY place accelerator.prepare() is called
         model, optimizer, train_loader = self.accelerator.prepare(
             self.model, self.optimizer, train_loader
         )
@@ -483,6 +489,14 @@ class Trainer:
 
         if val_loader is not None:
             val_loader = self.accelerator.prepare(val_loader)
+
+        # accelerator.load_state only restores models/optimizers already prepared.
+        if resume is not None:
+            self.load_checkpoint(resume)
+            for cb in self.callbacks:
+                if hasattr(cb, "seed_best"):
+                    cb.seed_best(self.resumed_metrics.get(cb.monitor))
+        self._sync_loss_step()
 
         # Initialize EMA state (after accelerator.prepare so weights are on device)
         if self.model_ema_decay is not None and self._ema_state is None:
@@ -565,11 +579,15 @@ class Trainer:
                         disc_loss, disc_dict = self._disc_train_step()
                         loss_dict.update(disc_dict)
 
-                    # global_step only increments on optimizer steps (sync_gradients=True)
-                    if self.accelerator.sync_gradients:
-                        self.global_step += 1
+                    self.global_step += 1
+                    self._sync_loss_step()
 
                 if self.global_step % self.log_every_steps == 0:
+                    loss_dict = {
+                        **loss_dict,
+                        "lr": self.optimizer.param_groups[0]["lr"],
+                        "epoch": epoch,
+                    }
                     self.train_logger.log_step(loss_dict, step=self.global_step)
 
                 pbar.set_postfix({"loss": f"{loss:.4f}", "step": self.global_step})
@@ -588,6 +606,19 @@ class Trainer:
             self._run_callbacks("on_epoch_end", epoch=epoch, metrics=epoch_metrics)
 
         self._run_callbacks("on_train_end")
+
+    def _sync_loss_step(self) -> None:
+        """Make the loss's adversarial schedule follow ``global_step``."""
+        if hasattr(self.loss_fn, "set_step"):
+            self.loss_fn.set_step(self.global_step)
+
+    def _adversarial_state(self) -> dict[str, torch.Tensor]:
+        """Discriminator weights and LeCAM statistics held by the loss."""
+        return {
+            k: v
+            for k, v in self.loss_fn.state_dict().items()
+            if k.startswith(("discriminator.", "lecam_loss."))
+        }
 
     def save_checkpoint(self, output_dir: str, metadata: dict = None):
         """Save training checkpoint.
@@ -629,14 +660,18 @@ class Trainer:
         if metadata is not None:
             metadata_dict.update(metadata)
 
-        metadata_file = checkpoint_dir / "metadata.json"
-        with open(metadata_file, "w") as f:
+        if not self.accelerator.is_main_process:
+            return
+
+        with open(checkpoint_dir / "metadata.json", "w") as f:
             json.dump(metadata_dict, f, indent=2)
 
-        # Save EMA state alongside checkpoint
         if self._ema_state is not None:
-            ema_path = checkpoint_dir / "ema_state.pt"
-            torch.save(self._ema_state, str(ema_path))
+            torch.save(self._ema_state, str(checkpoint_dir / "ema_state.pt"))
+
+        adversarial_state = self._adversarial_state()
+        if adversarial_state:
+            torch.save(adversarial_state, str(checkpoint_dir / "adversarial_state.pt"))
 
     def load_checkpoint(self, input_dir: str):
         """Load training checkpoint.
@@ -672,7 +707,11 @@ class Trainer:
                 "Please use a checkpoint directory with metadata.json"
             )
 
-        # Load Accelerate state (model, optimizer, registered schedulers)
+        if not getattr(self.accelerator, "_models", None):
+            raise ValueError(
+                "load_checkpoint() must be called after accelerator.prepare(); "
+                "otherwise model and optimizer state are silently not restored."
+            )
         self.accelerator.load_state(str(checkpoint_path))
 
         # Load metadata and restore training state
@@ -683,6 +722,7 @@ class Trainer:
 
             self.current_epoch = metadata.get("epoch", 0)
             self.global_step = metadata.get("global_step", 0)
+            self.resumed_metrics = metadata.get("metrics", {}) or {}
 
             # Validate warmup_steps config matches checkpoint
             saved_warmup_steps = metadata.get("warmup_steps")
@@ -719,3 +759,13 @@ class Trainer:
                 weights_only=True,
             )
             self._log("Loaded EMA state from checkpoint")
+
+        adversarial_path = checkpoint_path / "adversarial_state.pt"
+        if adversarial_path.exists():
+            state = torch.load(
+                str(adversarial_path),
+                map_location=self.accelerator.device,
+                weights_only=True,
+            )
+            self.loss_fn.load_state_dict(state, strict=False)
+            self._log("Loaded discriminator state from checkpoint")

@@ -137,9 +137,9 @@ class CombinedPerceptual(_GANLossBase):
 
         from .perceptual import SSIM3D, GramLoss, VGGFeatureLoss
 
-        # Only instantiate the VGG feature loss if we're actually using it
-        # (saves memory). NOTE: this is raw VGG16 feature L1, not calibrated
-        # LPIPS (see evaluation.compute_lpips for the calibrated metric).
+        # Built even when vgg_weight == 0 because LossConfig stages can raise it
+        # later. Raw VGG16 feature L1, not calibrated LPIPS (see
+        # evaluation.compute_lpips).
         if not use_ssim_instead_of_lpips:
             self.vgg_feature = VGGFeatureLoss(
                 dim=dim, weight=1.0, slice_stride=lpips_slice_stride
@@ -212,13 +212,10 @@ class CombinedPerceptual(_GANLossBase):
             total_loss = total_loss + self.quantization_weight * quant_loss_value
             loss_dict["quantization"] = quant_loss_value.item()
 
-        # Adversarial (generator) loss
-        self.iteration += 1
-        if self.has_discriminator and self.iteration >= self.discriminator_start_iter:
-            fake_logits = self.discriminator(reconstruction)
-            adv_loss = self.adversarial_loss.generator_loss(fake_logits)
-            total_loss = total_loss + self.adversarial_weight * adv_loss
-            loss_dict["adversarial_loss"] = adv_loss.item()
+        self._advance_iteration()
+        total_loss = self._add_generator_adversarial(
+            reconstruction, total_loss, loss_dict
+        )
 
         loss_dict["total"] = total_loss.item()
         return total_loss, loss_dict

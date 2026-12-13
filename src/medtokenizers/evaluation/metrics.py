@@ -128,14 +128,20 @@ def compute_mse(
     if isinstance(target, np.ndarray):
         target = torch.from_numpy(target)
 
-    if mask is not None:
-        if isinstance(mask, np.ndarray):
-            mask = torch.from_numpy(mask)
-        reconstruction = reconstruction * mask
-        target = target * mask
+    return _masked_mean((reconstruction.float() - target.float()).square(), mask).item()
 
-    mse = F.mse_loss(reconstruction, target, reduction="mean")
-    return mse.item()
+
+def _masked_mean(
+    values: torch.Tensor, mask: Optional[Union[torch.Tensor, np.ndarray]]
+) -> torch.Tensor:
+    """Mean of ``values`` (float) over voxels where ``mask`` is nonzero (all if None)."""
+    values = values.float()
+    if mask is None:
+        return values.mean()
+    if isinstance(mask, np.ndarray):
+        mask = torch.from_numpy(mask)
+    mask = mask.to(values.device).bool().expand_as(values)
+    return values[mask].mean()
 
 
 def compute_mae(
@@ -163,14 +169,7 @@ def compute_mae(
     if isinstance(target, np.ndarray):
         target = torch.from_numpy(target)
 
-    if mask is not None:
-        if isinstance(mask, np.ndarray):
-            mask = torch.from_numpy(mask)
-        reconstruction = reconstruction * mask
-        target = target * mask
-
-    mae = F.l1_loss(reconstruction, target, reduction="mean")
-    return mae.item()
+    return _masked_mean((reconstruction.float() - target.float()).abs(), mask).item()
 
 
 def compute_psnr(
@@ -237,13 +236,6 @@ def compute_ssim(
     reconstruction = reconstruction.float()
     target = target.float()
 
-    # Apply mask if provided
-    if mask is not None:
-        if isinstance(mask, np.ndarray):
-            mask = torch.from_numpy(mask)
-        reconstruction = reconstruction * mask
-        target = target * mask
-
     # Constants for stability
     C1 = (0.01 * data_range) ** 2
     C2 = (0.03 * data_range) ** 2
@@ -288,7 +280,8 @@ def compute_ssim(
         (mu1_sq + mu2_sq + C1) * (sigma1_sq + sigma2_sq + C2)
     )
 
-    return ssim_map.mean().item()
+    # A mask selects which local SSIM values are averaged.
+    return _masked_mean(ssim_map, mask).item()
 
 
 def compute_lpips(

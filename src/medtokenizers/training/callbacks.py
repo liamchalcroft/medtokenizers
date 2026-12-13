@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import re
+import shutil
 from abc import ABC
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
@@ -77,6 +80,30 @@ class Callback(ABC):
         pass
 
 
+def _monitored(callback: Any, metrics: dict) -> Optional[float]:
+    """The monitored metric as a float, or None if absent/NaN.
+
+    Warns once per callback if validation ran (some ``val_`` key is present) but
+    the monitored key is missing, which usually means a misspelt key such as
+    ``val_loss`` vs the loss's ``val_total``.
+    """
+    raw = metrics.get(callback.monitor)
+    if raw is None:
+        if any(str(k).startswith("val_") for k in metrics) and not getattr(
+            callback, "_warned_missing", False
+        ):
+            callback._warned_missing = True
+            logger.warning(
+                "%s: monitored metric %r not in %s",
+                type(callback).__name__,
+                callback.monitor,
+                sorted(metrics),
+            )
+        return None
+    value = _metric_to_float(raw)
+    return None if math.isnan(value) else value
+
+
 class EarlyStopping(Callback):
     """Early stopping callback to stop training when validation loss stops improving."""
 
@@ -91,7 +118,7 @@ class EarlyStopping(Callback):
         self.stopped_epoch = 0
 
     def on_epoch_end(self, trainer: Trainer, epoch: int, metrics: dict) -> None:
-        current_value = metrics.get(self.monitor)
+        current_value = _monitored(self, metrics)
         if current_value is None:
             return
 
@@ -109,7 +136,10 @@ class EarlyStopping(Callback):
 
 
 class Checkpoint(Callback):
-    """Save model checkpoints during training."""
+    """Save ``<filepath stem>_epoch<N>`` checkpoints when ``monitor`` improves
+    (or every epoch if ``save_best_only=False``) and every
+    ``save_every_n_epochs`` epochs. With ``keep_last_n``, only the newest
+    ``keep_last_n`` checkpoints and the best one are kept on disk."""
 
     def __init__(
         self,
@@ -119,7 +149,11 @@ class Checkpoint(Callback):
         mode: str = "min",
         verbose: bool = True,
         save_every_n_epochs: Optional[int] = None,
+        keep_last_n: Optional[int] = None,
     ):
+        if keep_last_n is not None and keep_last_n < 1:
+            raise ValueError(f"keep_last_n must be >= 1, got {keep_last_n}")
+        self.keep_last_n = keep_last_n
         self.filepath = Path(filepath)
         self.monitor = monitor
         self.save_best_only = save_best_only
@@ -130,39 +164,73 @@ class Checkpoint(Callback):
 
         self.filepath.parent.mkdir(parents=True, exist_ok=True)
 
+    def seed_best(self, value: Optional[float]) -> None:
+        """Restore the best monitored value after resuming from a checkpoint."""
+        if value is not None and not math.isnan(float(value)):
+            self.best_value = float(value)
+
     def on_epoch_end(self, trainer: Trainer, epoch: int, metrics: dict) -> None:
-        current_raw = metrics.get(self.monitor)
-        if current_raw is None:
-            return
-        current_value = _metric_to_float(current_raw)
-        if math.isnan(current_value):
-            return
+        current_value = _monitored(self, metrics)
 
         should_save = False
-        if not self.save_best_only:
-            should_save = True
-        else:
-            if self.best_value is None:
-                should_save = True
+        if current_value is not None:
+            improved = self.best_value is None or (
+                current_value < self.best_value
+                if self.mode == "min"
+                else current_value > self.best_value
+            )
+            if improved:
                 self.best_value = current_value
-            else:
-                if self.mode == "min" and current_value < self.best_value:
-                    should_save = True
-                    self.best_value = current_value
-                elif self.mode == "max" and current_value > self.best_value:
-                    should_save = True
-                    self.best_value = current_value
+            should_save = improved or not self.save_best_only
 
         if should_save:
             self._save(trainer, epoch, metrics, tag="best")
 
-        # Periodic checkpoint saving (unconditional, at fixed intervals)
-        if (
-            self.save_every_n_epochs is not None
+        # Periodic saves happen even on epochs without the monitored metric.
+        periodic = (
+            not should_save
+            and self.save_every_n_epochs is not None
             and (epoch + 1) % self.save_every_n_epochs == 0
-            and not should_save  # avoid duplicate save on same epoch
-        ):
+        )
+        if periodic:
             self._save(trainer, epoch, metrics, tag="periodic")
+        if should_save or periodic:
+            self._prune(trainer)
+
+    def _prune(self, trainer: Trainer) -> None:
+        """Delete this callback's checkpoints except the newest ``keep_last_n``
+        and the best by the metric stored in each checkpoint's metadata.json."""
+        if self.keep_last_n is None:
+            return
+        accelerator = getattr(trainer, "accelerator", None)
+        if accelerator is not None and not accelerator.is_main_process:
+            return
+        stem = self.filepath.stem if self.filepath.suffix else self.filepath.name
+        pattern = re.compile(rf"^{re.escape(stem)}_epoch(\d+)$")
+        found = sorted(
+            (int(m.group(1)), d)
+            for d in self.filepath.parent.iterdir()
+            if (m := pattern.match(d.name))
+            and d.is_dir()
+            and (d / "metadata.json").is_file()
+        )
+        keep = {d for _, d in found[-self.keep_last_n :]}
+        scored = []
+        for _, d in found:
+            try:
+                metadata = json.loads((d / "metadata.json").read_text())
+                value = float(metadata.get("metrics", {}).get(self.monitor))
+            except (ValueError, TypeError, OSError):
+                continue
+            if not math.isnan(value):
+                scored.append((value, d))
+        if scored:
+            keep.add((min(scored) if self.mode == "min" else max(scored))[1])
+        for _, d in found:
+            if d not in keep:
+                shutil.rmtree(d)
+                if self.verbose:
+                    _emit_message(trainer, f"Pruned checkpoint {d}")
 
     def _save(self, trainer: Trainer, epoch: int, metrics: dict, tag: str = "") -> None:
         """Save a checkpoint to disk.
@@ -203,14 +271,19 @@ class Checkpoint(Callback):
 class LRScheduler(Callback):
     """Learning rate scheduling."""
 
-    def __init__(self, scheduler: torch.optim.lr_scheduler._LRScheduler):
+    def __init__(
+        self,
+        scheduler: torch.optim.lr_scheduler._LRScheduler,
+        monitor: str = "val_loss",
+    ):
         self.scheduler = scheduler
+        self.monitor = monitor  # used by ReduceLROnPlateau only
 
     def on_epoch_end(self, trainer: Trainer, epoch: int, metrics: dict) -> None:
         if isinstance(self.scheduler, torch.optim.lr_scheduler.ReduceLROnPlateau):
-            val_loss = metrics.get("val_loss")
-            if val_loss is not None:
-                self.scheduler.step(val_loss)
+            value = _monitored(self, metrics)
+            if value is not None:
+                self.scheduler.step(value)
         else:
             self.scheduler.step()
 

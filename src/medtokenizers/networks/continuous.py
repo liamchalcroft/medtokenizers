@@ -1,44 +1,4 @@
-"""Continuous latent space tokenizers (VAE/AE).
-
-This module implements tokenizers that map images to continuous latent
-representations, optionally with variational regularization (VAE).
-
-Continuous vs Discrete Tokenizers
----------------------------------
-Continuous tokenizers (this module):
-- Produce real-valued latent vectors z ∈ ℝ^d
-- Suitable for diffusion model latent spaces
-- VAE variant regularizes toward N(0,1) prior
-
-Discrete tokenizers (see discrete.py):
-- Produce integer codes from finite vocabulary
-- Suitable for autoregressive/transformer models
-- Require quantization layer (VQ, FSQ, etc.)
-
-VAE Theory
-----------
-The Variational Autoencoder learns:
-- Encoder q(z|x): Maps input to latent distribution
-- Decoder p(x|z): Reconstructs input from latent
-
-Training objective (ELBO):
-    L = E_q[log p(x|z)] - β * KL(q(z|x) || p(z))
-
-Where:
-- First term: reconstruction quality
-- Second term: regularization toward prior p(z) = N(0,1)
-- β: KL weight (β=1 is standard VAE, β<1 for better reconstruction)
-
-Architecture
-------------
-```
-Input -> Encoder -> μ, σ² -> Sample z -> Decoder -> Reconstruction
-                           └── Reparameterization trick
-                               z = μ + σ * ε, ε ~ N(0,1)
-```
-
-For AE (no KL), encoder outputs z directly without sampling.
-"""
+"""Continuous latent tokenizers (VAE / deterministic AE)."""
 
 from __future__ import annotations
 
@@ -64,87 +24,35 @@ FormulationType = Literal["VAE", "AE"]
 
 
 class ContinuousTokenizer(BaseTokenizer):
-    """Continuous latent tokenizer for medical imaging (VAE/AE).
+    """Convolutional VAE or autoencoder with a continuous latent.
 
-    This tokenizer learns a continuous latent representation using either:
-    - **VAE**: Variational Autoencoder with KL divergence regularization
-    - **AE**: Standard Autoencoder without probabilistic modeling
-
-    The VAE variant is particularly useful for:
-    - Latent diffusion models (LDM)
-    - Interpolation in latent space
-    - Generative modeling with controllable sampling
-
-    Architecture Details
-    --------------------
-    The network follows a symmetric encoder-decoder design::
-
-        Encoder Path:
-        Input(H,W,D) -> Conv_in -> ResBlocks -> Downsample -> ... -> Conv_out -> mu, sigma^2
-
-        Decoder Path:
-        z -> Conv_in -> ResBlocks -> Upsample -> ... -> Conv_out -> Output(H,W,D)
-
-    Key architectural choices:
-    - **quant_conv**: 1x1 conv reducing encoder output to latent dimension
-    - **post_quant_conv**: 1x1 conv expanding latent to decoder input
-    - **GroupNorm**: Batch-size independent normalization
-    - **Swish activation**: Smooth, non-monotonic activation
-
-    Memory Optimization
-    -------------------
-    For 3D volumes, the model automatically:
-    - Uses channels_last_3d memory format for better cache efficiency
-    - Supports gradient checkpointing (via use_checkpointing kwarg)
+    With ``formulation="VAE"`` the encoder predicts a mean and log-variance
+    (clamped to [-30, 20]); a latent is sampled in training mode and the mean is
+    used in eval mode. ``forward`` returns a per-sample KL in ``kl_loss``.
+    With ``separate_quant_conv=True`` (default, MAISI layout) the mean and
+    log-variance come from two 1x1 convs (``quant_conv_mu`` /
+    ``quant_conv_log_sigma``; the latter outputs a log-variance, as in MONAI);
+    otherwise one conv produces both. ``formulation="AE"`` is deterministic.
 
     Args:
-        dim: Spatial dimensionality (2 for 2D images, 3 for 3D volumes)
-        in_channels: Number of input channels (1 for grayscale, 3 for RGB)
-        out_channels: Number of output channels (usually same as in_channels)
-        z_channels: Intermediate channels after encoder, before quant_conv
-        z_factor: Multiplier for encoder output channels. Default: 2 for VAE
-                 (outputs μ and σ²), 1 for AE (outputs z directly)
-        latent_channels: Final latent dimension (e.g., 4 for SD-style VAE)
-        channels: Base channel count (scaled by channels_mult)
-        channels_mult: Channel multipliers at each resolution level.
-                      Example: (1, 2, 4) means channels → 2*channels → 4*channels
-        num_res_blocks: Number of residual blocks per resolution level
-        attn_resolutions: Spatial resolutions where self-attention is applied
-        dropout: Dropout probability in residual blocks
-        resolution: Input spatial resolution (for attention position info)
-        spatial_compression: Total downsampling factor (e.g., 8 = 3 downsamples)
-        formulation: "VAE" for variational, "AE" for deterministic
-        name: Model identifier for saving/loading
-        **kwargs: Additional args passed to Encoder/Decoder (e.g., use_checkpointing)
+        dim: 2 or 3.
+        z_channels: Encoder output / decoder input channels.
+        z_factor: Encoder output multiplier when ``separate_quant_conv`` is off
+            (default 2 for VAE, 1 for AE).
+        latent_channels: Channels of the latent returned by :meth:`tokenize`.
+        channels, channels_mult, num_res_blocks, attn_resolutions, dropout,
+            resolution, spatial_compression: Encoder/decoder layout, see
+            :class:`~medtokenizers.modules.layers.Encoder`.
+        decoder_blocks_per_stage: Residual blocks per decoder level; see
+            :func:`_default_decoder_blocks` for the default.
+        **kwargs: Forwarded to Encoder/Decoder (``patch_size``,
+            ``patch_method``, ``voronoi_jitter``, ``use_checkpointing``).
 
     Example:
-        >>> # Create a 3D VAE with 4-channel latent (like Stable Diffusion)
-        >>> model = ContinuousTokenizer(
-        ...     dim=3,
-        ...     in_channels=1,
-        ...     out_channels=1,
-        ...     z_channels=128,
-        ...     latent_channels=4,
-        ...     channels=64,
-        ...     channels_mult=(1, 2, 4),
-        ...     spatial_compression=8,
-        ...     formulation='VAE'
-        ... )
-        >>>
-        >>> # Forward pass returns dict with reconstructions and KL loss
-        >>> volume = torch.randn(1, 1, 128, 128, 128)
-        >>> output = model(volume)
-        >>> recon = output['reconstructions']
-        >>> kl_loss = output.get('kl_loss')  # Only for VAE
-        >>>
-        >>> # For inference, use tokenize/detokenize
+        >>> model = ContinuousTokenizer(dim=3, latent_channels=4, spatial_compression=4)
         >>> with model.inference_mode():
-        ...     latents = model.tokenize(volume)  # (1, 4, 16, 16, 16)
-        ...     reconstructed = model.detokenize(latents)
-
-    References:
-        Kingma & Welling "Auto-Encoding Variational Bayes" (2013)
-        Rombach et al. "High-Resolution Image Synthesis with Latent Diffusion Models"
+        ...     z = model.tokenize(torch.randn(1, 1, 64, 64, 64))  # (1, 4, 16, 16, 16)
+        ...     recon = model.detokenize(z)
     """
 
     def __init__(
@@ -171,16 +79,12 @@ class ContinuousTokenizer(BaseTokenizer):
         **kwargs: Any,
     ) -> None:
         super().__init__(dim=dim, name=name)
-
-        # Validate inputs
-        if dim not in [2, 3]:
-            raise ValueError(f"dim must be 2 or 3, got {dim}")
+        _check_layer_kwargs(kwargs, type(self).__name__)
         if formulation not in ["AE", "VAE"]:
             raise ValueError(f"formulation must be 'AE' or 'VAE', got {formulation}")
-
-        # Default decoder_blocks_per_stage to MAISI-compatible [2, 2, 0] if not provided
-        if decoder_blocks_per_stage is None:
-            decoder_blocks_per_stage = [2, 2, 0]
+        decoder_blocks_per_stage = _default_decoder_blocks(
+            decoder_blocks_per_stage, channels_mult, num_res_blocks
+        )
 
         # Store config for serialization
         self.config = {
@@ -264,7 +168,6 @@ class ContinuousTokenizer(BaseTokenizer):
         self.decoder = Decoder(dim=dim, z_channels=z_channels, **layer_kwargs)
         self.post_quant_conv = conv_class(latent_channels, z_channels, kernel_size=1)
 
-        # Distribution for VAE vs AE (only used when not separate_quant_conv)
         self.distribution = (
             GaussianDistribution() if formulation == "VAE" else IdentityDistribution()
         )
@@ -275,132 +178,58 @@ class ContinuousTokenizer(BaseTokenizer):
         Float[torch.Tensor, "batch latent_channels *spatial_compressed"],
         tuple[torch.Tensor, ...],
     ]:
-        """Encode input to latent representation.
+        """Encode ``x`` to ``(latent, (kl_loss, extra))``.
 
-        For VAE:
-        - Encoder outputs (μ, log σ²)
-        - Samples z using reparameterization: z = μ + σ * ε
-        - Returns (z, (kl_loss, (mean, logvar)))
-
-        For AE:
-        - Encoder outputs z directly
-        - Returns (z, (zero_kl, zero_logvar))
-
-        Args:
-            x: Input tensor of shape ``(B, C, *spatial)`` where:
-                - B: batch size
-                - C: number of channels (must match model's in_channels)
-                - spatial: (H, W) for 2D or (H, W, D) for 3D
-
-        Returns:
-            Tuple of:
-            - latent: Sampled or deterministic latent tensor
-            - distribution_output: KL loss and posterior parameters
-
-        Raises:
-            TypeError: If x is not a floating point tensor
-            ValueError: If x has wrong shape or contains NaN/Inf
+        VAE: ``extra`` is ``(mean, logvar)`` and ``kl_loss`` has shape ``(B,)``.
+        The latent is sampled, except in eval mode with ``separate_quant_conv``
+        where it is the mean.
+        AE: ``kl_loss`` and ``extra`` are zeros of shape ``(B, 1)``.
         """
         validate_tensor_input(x, self.dim, self.config["in_channels"], "encode")
 
         h = self.encoder(x)
-
-        if self.separate_quant_conv:
-            assert self.quant_conv_mu is not None
-            assert self.quant_conv_log_sigma is not None
-            mu = self.quant_conv_mu(h)
-            log_sigma = self.quant_conv_log_sigma(h)
-
-            if self.training:
-                std = torch.exp(log_sigma)
-                z = mu + std * torch.randn_like(std)
-            else:
-                z = mu
-
-            kl_loss = 0.5 * torch.sum(
-                mu.pow(2) + log_sigma.exp().pow(2) - 1 - 2 * log_sigma
-            )
-            return z, (kl_loss, (mu, log_sigma))
-        else:
-            assert self.quant_conv is not None
-            moments = self.quant_conv(h)
-            return self.distribution(moments)
+        if not self.separate_quant_conv:
+            return self.distribution(self.quant_conv(h))
+        moments = torch.cat(
+            [self.quant_conv_mu(h), self.quant_conv_log_sigma(h)], dim=1
+        )
+        latent, (kl_loss, extra) = self.distribution(moments)
+        if self.formulation == "VAE" and not self.training:
+            # The MAISI layout has always used the posterior mean in eval mode.
+            latent = extra[0]
+        return latent, (kl_loss, extra)
 
     def decode(
         self, z: Float[torch.Tensor, "batch latent_channels *spatial_compressed"]
     ) -> Float[torch.Tensor, "batch channels *spatial"]:
-        """Decode latent representation to output.
-
-        Args:
-            z: Latent tensor from encode() or external source.
-               Shape: ``(B, latent_channels, *spatial_compressed)``
-
-        Returns:
-            Reconstructed output with original spatial dimensions
-
-        Raises:
-            TypeError: If z is not a floating point tensor
-            ValueError: If z has wrong shape or contains NaN/Inf
-        """
         validate_tensor_input(z, self.dim, self.latent_channels, "decode")
-
-        z = self.post_quant_conv(z)
-        return self.decoder(z)
+        return self.decoder(self.post_quant_conv(z))
 
     def forward(
         self, input: Float[torch.Tensor, "batch channels *spatial"]
     ) -> dict[str, torch.Tensor] | NetworkEval:
-        """Full forward pass: encode -> decode.
+        """Encode and decode.
 
-        During training, returns a dict with all outputs for loss computation.
-        During evaluation, returns a NetworkEval namedtuple.
-
-        Args:
-            input: Input tensor
-
-        Returns:
-            Training mode (dict):
-                - 'reconstructions': Decoded output
-                - 'posteriors': (mean, logvar) for VAE, or identity for AE
-                - 'latent'/'latents': Sampled latent tensor
-                - 'kl_loss': KL divergence (VAE only)
-
-            Eval mode (NetworkEval):
-                - reconstructions: Decoded output
-                - posteriors: Distribution parameters
-                - latent: Sampled latent
+        Training mode returns a dict with ``reconstructions``, ``posteriors``,
+        ``latent``/``latents`` and, for VAE, ``kl_loss``; eval mode returns
+        :class:`NetworkEval`. ``posteriors`` is ``(mean, logvar)`` for VAE and the
+        zero placeholders ``(kl, logvar)`` for AE.
         """
-        latent, distribution_output = self.encode(input)
+        latent, (kl_loss, extra) = self.encode(input)
         reconstructions = self.decode(latent)
-
-        # Parse distribution output based on formulation
-        # GaussianDistribution: (kl_loss, (mean, logvar))
-        # IdentityDistribution: (zero_kl, zero_logvar)
-        if isinstance(distribution_output, tuple) and len(distribution_output) == 2:
-            if isinstance(distribution_output[1], tuple):
-                # VAE: GaussianDistribution format
-                kl_loss, (mean, logvar) = distribution_output
-                posteriors = (mean, logvar)
-
-                if self.training:
-                    return {
-                        "reconstructions": reconstructions,
-                        "posteriors": posteriors,
-                        "kl_loss": kl_loss,
-                        "latent": latent,
-                        "latents": latent,
-                    }
-            else:
-                # AE: IdentityDistribution format
-                posteriors = distribution_output
+        is_vae = self.formulation == "VAE"
+        posteriors = extra if is_vae else (kl_loss, extra)
 
         if self.training:
-            return {
+            out = {
                 "reconstructions": reconstructions,
                 "posteriors": posteriors,
                 "latent": latent,
                 "latents": latent,
             }
+            if is_vae:
+                out["kl_loss"] = kl_loss
+            return out
 
         return NetworkEval(
             reconstructions=reconstructions, posteriors=posteriors, latent=latent
@@ -409,43 +238,40 @@ class ContinuousTokenizer(BaseTokenizer):
     def tokenize(
         self, x: Float[torch.Tensor, "batch channels *spatial"]
     ) -> Float[torch.Tensor, "batch latent_channels *spatial_compressed"]:
-        """Encode input to latent representation (convenience method).
-
-        For inference, this is the primary encoding method. For VAE, returns
-        the sampled latent (not the mean), enabling diverse reconstructions.
-
-        Args:
-            x: Input tensor
-
-        Returns:
-            Latent tensor suitable for storage, manipulation, or decoding
-        """
+        """Latent for ``x`` (posterior mean in eval mode, a sample in training)."""
         return self.encode(x)[0]
 
     def get_latent_shape(self, input_shape: tuple[int, ...]) -> tuple[int, ...]:
-        """Calculate output latent shape for given input shape.
+        """Latent shape ``(B, latent_channels, *spatial // spatial_compression)``."""
+        spatial = tuple(s // self.spatial_compression for s in input_shape[2:])
+        return (input_shape[0], self.latent_channels, *spatial)
 
-        Useful for pre-allocating memory or understanding compression ratio.
 
-        Args:
-            input_shape: Input tensor shape (B, C, H, W) or (B, C, H, W, D)
+# Extra keyword arguments forwarded to Encoder/Decoder.
+_LAYER_KWARGS = frozenset(
+    {"patch_size", "patch_method", "voronoi_jitter", "use_checkpointing"}
+)
 
-        Returns:
-            Expected latent shape (B, latent_channels, H', W') or (B, C', H', W', D')
-            where spatial dims are compressed by spatial_compression factor
-        """
-        b = input_shape[0]
-        compression = self.spatial_compression
 
-        if self.dim == 2:
-            h, w = input_shape[2], input_shape[3]
-            return (b, self.latent_channels, h // compression, w // compression)
-        else:
-            h, w, d = input_shape[2], input_shape[3], input_shape[4]
-            return (
-                b,
-                self.latent_channels,
-                h // compression,
-                w // compression,
-                d // compression,
-            )
+def _check_layer_kwargs(kwargs: dict, owner: str) -> None:
+    unknown = sorted(set(kwargs) - _LAYER_KWARGS)
+    if unknown:
+        raise TypeError(f"{owner} got unexpected keyword arguments: {unknown}")
+
+
+def _default_decoder_blocks(
+    decoder_blocks_per_stage: Optional[list[int]],
+    channels_mult: tuple[int, ...],
+    num_res_blocks: int,
+) -> list[int]:
+    """Default decoder blocks per level.
+
+    Up to three levels this is (a prefix of) MAISI's ``[2, 2, 0]``, independent
+    of ``num_res_blocks``, for compatibility with existing configs; deeper models
+    use ``num_res_blocks`` per level.
+    """
+    if decoder_blocks_per_stage is not None:
+        return list(decoder_blocks_per_stage)
+    if len(channels_mult) <= 3:
+        return [2, 2, 0][: len(channels_mult)]
+    return [num_res_blocks] * len(channels_mult)

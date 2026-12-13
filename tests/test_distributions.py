@@ -35,14 +35,14 @@ class TestIdentityDistribution:
         latent, _ = dist(x_3d)
         assert latent.shape == x_3d.shape
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_device_consistency(self):
         dist = IdentityDistribution()
-        if torch.cuda.is_available():
-            x = torch.randn(2, 4, 8, 8, device="cuda")
-            latent, (kl, logvar) = dist(x)
+        x = torch.randn(2, 4, 8, 8, device="cuda")
+        latent, (kl, logvar) = dist(x)
 
-            assert latent.device == x.device
-            assert kl.device == x.device
+        assert latent.device == x.device
+        assert kl.device == x.device
 
 
 class TestGaussianDistribution:

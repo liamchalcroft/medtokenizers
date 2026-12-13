@@ -118,7 +118,7 @@ import torch
 from medtokenizers import MAISITokenizer, example_volume_path
 
 img = medrs.load(str(example_volume_path()))
-volume = img.to_torch_with_dtype_and_device(dtype=torch.float32)
+volume = img.to_torch("float32")
 volume = volume.unsqueeze(0).unsqueeze(0)  # (H, W, D) -> (1, 1, H, W, D)
 volume = (volume - volume.min()) / (volume.max() - volume.min() + 1e-8)
 

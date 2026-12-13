@@ -54,7 +54,6 @@ def _make_openmind_args(model_type: str, twod: bool) -> SimpleNamespace:
         commitment_loss_weight=0.25,
         quant_temp=0.01,
         use_norm=False,
-        mcq_heads=1,
     )
 
 

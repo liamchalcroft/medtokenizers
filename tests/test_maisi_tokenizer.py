@@ -69,11 +69,11 @@ def test_maisi_encode_decode_round_trip(small_config: dict) -> None:
     # 4x spatial compression on a 32^3 volume -> 8^3 latent grid.
     assert latent.shape == (1, model.latent_channels, 8, 8, 8)
     assert recon.shape == x.shape
-    # VAE encode returns (kl_loss, (mu, log_sigma)).
-    assert isinstance(distribution_output, tuple)
-    kl_loss, posteriors = distribution_output
-    assert kl_loss.ndim == 0
-    assert posteriors[0].shape == latent.shape
+    # VAE encode returns (per-sample kl_loss, (mean, logvar)); eval uses the mean.
+    kl_loss, (mean, logvar) = distribution_output
+    assert kl_loss.shape == (1,)
+    torch.testing.assert_close(latent, mean)
+    assert logvar.shape == latent.shape
 
 
 def test_maisi_forward_eval_returns_namedtuple(small_config: dict) -> None:

@@ -33,7 +33,6 @@ class TestContinuousTokenizerPersistence:
         model = ContinuousTokenizer(
             dim=2,
             z_channels=4,
-            embedding_dim=4,
             z_factor=1,
             latent_channels=4,
             formulation="AE",
@@ -66,7 +65,6 @@ class TestContinuousTokenizerPersistence:
         model = ContinuousTokenizer(
             dim=3,
             z_channels=4,
-            embedding_dim=4,
             z_factor=2,
             latent_channels=4,
             formulation="VAE",
@@ -98,7 +96,7 @@ class TestDiscreteTokenizerPersistence:
             quantizer="VQ",
             num_embeddings=16,
             levels=[2] * 4,
-            num_quantizers=1,
+            num_codebooks=1,
             **base_kwargs,
         ).to(torch.float32)
 
@@ -124,7 +122,7 @@ class TestDiscreteTokenizerPersistence:
             quantizer="FSQ",
             levels=[5, 5, 5, 5],
             num_embeddings=16,  # Ignored for FSQ
-            num_quantizers=1,
+            num_codebooks=1,
             **base_kwargs,
         ).to(torch.float32)
 
@@ -148,7 +146,7 @@ class TestTokenizeDetokenize:
             quantizer="FSQ",
             levels=[5, 5, 5, 5],
             num_embeddings=16,
-            num_quantizers=1,
+            num_codebooks=1,
             **base_kwargs,
         ).to(torch.float32)
 
@@ -170,7 +168,7 @@ class TestTokenizeDetokenize:
             quantizer="VQ",
             num_embeddings=32,
             levels=[2] * 4,
-            num_quantizers=1,
+            num_codebooks=1,
             **base_kwargs,
         ).to(torch.float32)
 
@@ -191,7 +189,6 @@ class TestEncodeBatch:
         model = ContinuousTokenizer(
             dim=2,
             z_channels=4,
-            embedding_dim=4,
             z_factor=1,
             latent_channels=4,
             formulation="AE",
@@ -215,7 +212,6 @@ class TestEncodeBatch:
         model = ContinuousTokenizer(
             dim=2,
             z_channels=4,
-            embedding_dim=4,
             z_factor=1,
             latent_channels=4,
             formulation="AE",
@@ -242,7 +238,6 @@ class TestLoadErrors:
         model = ContinuousTokenizer(
             dim=2,
             z_channels=4,
-            embedding_dim=4,
             z_factor=1,
             latent_channels=4,
             formulation="AE",

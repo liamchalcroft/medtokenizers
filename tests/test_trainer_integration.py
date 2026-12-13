@@ -44,7 +44,7 @@ def simple_model():
         channels_mult=[1, 1],
         num_res_blocks=1,
         resolution=32,
-        quantizer_type="VQ",
+        quantizer="VQ",
     )
 
 
@@ -180,6 +180,10 @@ def test_trainer_checkpoint_save_load_directory(
     simple_model, simple_optimizer, dummy_accelerator
 ):
     """Test checkpoint save/load with Accelerate directory format."""
+    # load_state only restores objects registered via accelerator.prepare().
+    simple_model, simple_optimizer = dummy_accelerator.prepare(
+        simple_model, simple_optimizer
+    )
     loss_config = LossConfig(l1_weight=1.0, quant_weight=0.5)
     trainer = Trainer(
         model=simple_model,
@@ -197,6 +201,11 @@ def test_trainer_checkpoint_save_load_directory(
         metadata_file = ckpt_dir / "metadata.json"
         assert metadata_file.exists()
 
+        saved = {k: v.clone() for k, v in simple_model.state_dict().items()}
+        with torch.no_grad():
+            for p in simple_model.parameters():
+                p.add_(1.0)
+
         new_trainer = Trainer(
             model=simple_model,
             optimizer=simple_optimizer,
@@ -207,6 +216,8 @@ def test_trainer_checkpoint_save_load_directory(
 
         assert new_trainer.current_epoch == 5
         assert new_trainer.global_step == 100
+        for k, v in simple_model.state_dict().items():
+            assert torch.equal(v, saved[k]), k
 
 
 @pytest.mark.skipif(not ACCELERATE_AVAILABLE, reason="accelerate not installed")

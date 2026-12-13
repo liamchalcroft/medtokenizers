@@ -33,13 +33,11 @@ class TestSlidingWindowInference:
             in_channels=1,
             out_channels=1,
             z_channels=4,
-            latent_channels=4,
             channels=8,
             channels_mult=(1, 2),
             num_res_blocks=1,
             attn_resolutions=(),
             spatial_compression=4,
-            codebook_size=256,
         )
 
     def test_no_sliding_window(self, continuous_tokenizer):

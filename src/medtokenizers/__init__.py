@@ -6,6 +6,7 @@ integration via ``from_pretrained()``.
 """
 
 from . import config, evaluation, inference, training
+from .acquisition import AcquisitionParams, RandomAcquisition, simulate_acquisition
 
 # Import configuration utilities
 from .config import (
@@ -88,6 +89,10 @@ __all__ = [
     "pad_divisible",
     "unpad",
     "example_volume_path",
+    # Acquisition simulation
+    "AcquisitionParams",
+    "RandomAcquisition",
+    "simulate_acquisition",
     # Configuration
     "get_config",
     # Evaluation

@@ -23,7 +23,6 @@ def test_continuous_tokenizer_autoencoder_2d(base_kwargs: dict) -> None:
     model = ContinuousTokenizer(
         dim=2,
         z_channels=4,
-        embedding_dim=4,
         z_factor=1,
         latent_channels=4,
         formulation="AE",
@@ -41,7 +40,6 @@ def test_continuous_tokenizer_variational_3d(base_kwargs: dict) -> None:
     model = ContinuousTokenizer(
         dim=3,
         z_channels=4,
-        embedding_dim=4,
         z_factor=2,
         latent_channels=4,
         formulation="VAE",
@@ -64,8 +62,6 @@ def test_discrete_tokenizer_vector_quantizer_round_trip(base_kwargs: dict) -> No
         embedding_dim=4,
         quantizer="VQ",
         num_embeddings=16,
-        levels=[2] * 4,
-        num_quantizers=2,
         **base_kwargs,
     ).to(torch.float32)
     x = torch.randn(2, 1, 16, 16, dtype=torch.float32)
@@ -85,20 +81,21 @@ def test_discrete_tokenizer_residual_fsq_handles_flat_tokens(base_kwargs: dict) 
         embedding_dim=6,
         quantizer="RESFSQ",
         levels=[2] * 6,
-        num_quantizers=3,
+        num_codebooks=3,
         **base_kwargs,
-    ).to(torch.float32)
-    model.eval()
-    x = torch.randn(1, 1, 16, 16, 24, dtype=torch.float32)
+    ).eval()
+    x = torch.randn(1, 1, 16, 16, 16)
 
     with torch.no_grad():
-        tokens = model.tokenize(x)
-        spatial_shape = tokens.shape[2:]
-        recon = model.detokenize(tokens.flatten(2), spatial_shape=spatial_shape)
+        tokens, quantised, _ = model.encode(x)
+        assert tokens.shape == (1, 3, 4, 4, 4)
+        expected = model.decode(quantised)
+        flat = tokens.flatten(2)
+        with pytest.raises(ValueError, match="spatial_shape"):
+            model.detokenize(flat)
+        recon = model.detokenize(flat, spatial_shape=(4, 4, 4))
 
-        assert torch.allclose(recon, model.detokenize(tokens), atol=1e-5)
-    with pytest.raises(ValueError, match="spatial_shape"):
-        model.detokenize(tokens.flatten(2))
+    torch.testing.assert_close(recon, expected)
 
 
 def test_discrete_tokenizer_rejects_unknown_quantizer(base_kwargs: dict) -> None:
@@ -109,7 +106,6 @@ def test_discrete_tokenizer_rejects_unknown_quantizer(base_kwargs: dict) -> None
             embedding_dim=4,
             quantizer="UNKNOWN",
             levels=[2] * 4,
-            num_quantizers=1,
             **base_kwargs,
         )
 

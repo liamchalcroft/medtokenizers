@@ -88,12 +88,23 @@ class _GANLossBase(nn.Module):
         if not self.has_discriminator:
             return torch.tensor(0.0, device=real_images.device), {}
 
+        use_r1 = getattr(self, "use_r1_penalty", False)
+        if use_r1:
+            real_images.requires_grad_(True)
+
         real_logits = self.discriminator(real_images)
         fake_logits = self.discriminator(reconstructions.detach())
+        if not real_logits or not fake_logits:
+            # Inputs below the discriminator's receptive field give no scales.
+            return torch.zeros((), device=real_images.device), {}
 
         disc_loss = self.adversarial_loss.discriminator_loss(real_logits, fake_logits)
-
         loss_dict = {"discriminator_loss": disc_loss.item()}
+
+        if use_r1 and self.iteration % self.r1_penalty_interval == 0:
+            r1_loss = self.r1_penalty(real_images, real_logits)
+            disc_loss = disc_loss + r1_loss
+            loss_dict["r1_penalty"] = r1_loss.item()
 
         if self.use_lecam:
             lecam_loss = self.lecam_loss(real_logits, fake_logits)
@@ -101,6 +112,28 @@ class _GANLossBase(nn.Module):
             loss_dict["lecam_loss"] = lecam_loss.item()
 
         return disc_loss, loss_dict
+
+    def set_step(self, step: int) -> None:
+        """Drive ``iteration`` (which gates the adversarial term via
+        ``discriminator_start_iter``) from the trainer's optimizer step instead of
+        counting forward calls, which include validation and reset on resume."""
+        self.iteration = int(step)
+        self._step_driven = True
+
+    def _advance_iteration(self) -> None:
+        if not getattr(self, "_step_driven", False):
+            self.iteration += 1
+
+    def _add_generator_adversarial(
+        self, reconstructions: torch.Tensor, total_loss: torch.Tensor, loss_dict: dict
+    ) -> torch.Tensor:
+        if self.has_discriminator and self.iteration >= self.discriminator_start_iter:
+            adv_loss = self.adversarial_loss.generator_loss(
+                self.discriminator(reconstructions)
+            )
+            loss_dict["adversarial_loss"] = adv_loss.item()
+            total_loss = total_loss + self.adversarial_weight * adv_loss
+        return total_loss
 
 
 class VQGANLoss(_GANLossBase):
@@ -168,43 +201,13 @@ class VQGANLoss(_GANLossBase):
             lpips_slice_stride=lpips_slice_stride,
         )
 
-    def discriminator_step(
-        self,
-        real_images: Float[torch.Tensor, "batch channels ..."],
-        reconstructions: Float[torch.Tensor, "batch channels ..."],
-    ) -> tuple[Float[torch.Tensor, ""], dict]:
-        if not self.has_discriminator:
-            return torch.tensor(0.0, device=real_images.device), {}
-
-        if self.use_r1_penalty:
-            real_images.requires_grad_(True)
-
-        real_logits = self.discriminator(real_images)
-        fake_logits = self.discriminator(reconstructions.detach())
-
-        disc_loss = self.adversarial_loss.discriminator_loss(real_logits, fake_logits)
-
-        loss_dict = {"discriminator_loss": disc_loss.item()}
-
-        if self.use_r1_penalty and self.iteration % self.r1_penalty_interval == 0:
-            r1_loss = self.r1_penalty(real_images, real_logits)
-            disc_loss = disc_loss + r1_loss
-            loss_dict["r1_penalty"] = r1_loss.item()
-
-        if self.use_lecam:
-            lecam_loss = self.lecam_loss(real_logits, fake_logits)
-            disc_loss = disc_loss + lecam_loss
-            loss_dict["lecam_loss"] = lecam_loss.item()
-
-        return disc_loss, loss_dict
-
     def generator_step(
         self,
         real_images: Float[torch.Tensor, "batch channels ..."],
         reconstructions: Float[torch.Tensor, "batch channels ..."],
         quant_loss: Optional[Float[torch.Tensor, "..."]] = None,
     ) -> tuple[Float[torch.Tensor, ""], dict]:
-        self.iteration += 1
+        self._advance_iteration()
 
         recon_loss = self._recon_loss(reconstructions, real_images)
         total_loss = self.reconstruction_weight * recon_loss
@@ -213,19 +216,17 @@ class VQGANLoss(_GANLossBase):
 
         if self.has_perceptual:
             perceptual_loss = self.perceptual_loss(reconstructions, real_images)
-            total_loss += perceptual_loss
+            total_loss = total_loss + perceptual_loss
             loss_dict["perceptual_loss"] = perceptual_loss.item()
 
         if quant_loss is not None:
             quant_loss_value = quant_loss.mean()
-            total_loss += self.quantization_weight * quant_loss_value
+            total_loss = total_loss + self.quantization_weight * quant_loss_value
             loss_dict["quantization_loss"] = quant_loss_value.item()
 
-        if self.has_discriminator and self.iteration >= self.discriminator_start_iter:
-            fake_logits = self.discriminator(reconstructions)
-            adv_loss = self.adversarial_loss.generator_loss(fake_logits)
-            total_loss += self.adversarial_weight * adv_loss
-            loss_dict["adversarial_loss"] = adv_loss.item()
+        total_loss = self._add_generator_adversarial(
+            reconstructions, total_loss, loss_dict
+        )
 
         loss_dict["total_loss"] = total_loss.item()
         return total_loss, loss_dict
@@ -316,7 +317,7 @@ class VAEGANLoss(_GANLossBase):
         kl_loss: Optional[Float[torch.Tensor, "batch"]] = None,
         posteriors: Optional[tuple] = None,
     ) -> tuple[Float[torch.Tensor, ""], dict]:
-        self.iteration += 1
+        self._advance_iteration()
 
         recon_loss = self._recon_loss(reconstructions, real_images)
         total_loss = self.reconstruction_weight * recon_loss
@@ -325,12 +326,12 @@ class VAEGANLoss(_GANLossBase):
 
         if self.has_perceptual:
             perceptual_loss = self.perceptual_loss(reconstructions, real_images)
-            total_loss += perceptual_loss
+            total_loss = total_loss + perceptual_loss
             loss_dict["perceptual_loss"] = perceptual_loss.item()
 
         if kl_loss is not None:
             kl_loss_value = kl_loss.mean()
-            total_loss += self.kl_weight * kl_loss_value
+            total_loss = total_loss + self.kl_weight * kl_loss_value
             loss_dict["kl_loss"] = kl_loss_value.item()
             loss_dict["kl_weight"] = self.kl_weight
 
@@ -339,11 +340,9 @@ class VAEGANLoss(_GANLossBase):
                 std = torch.exp(0.5 * logvar).mean().item()
                 loss_dict["latent_std"] = std
 
-        if self.has_discriminator and self.iteration >= self.discriminator_start_iter:
-            fake_logits = self.discriminator(reconstructions)
-            adv_loss = self.adversarial_loss.generator_loss(fake_logits)
-            total_loss += self.adversarial_weight * adv_loss
-            loss_dict["adversarial_loss"] = adv_loss.item()
+        total_loss = self._add_generator_adversarial(
+            reconstructions, total_loss, loss_dict
+        )
 
         loss_dict["total_loss"] = total_loss.item()
         return total_loss, loss_dict

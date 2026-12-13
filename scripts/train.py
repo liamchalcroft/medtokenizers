@@ -16,7 +16,6 @@ import warnings
 from pathlib import Path
 
 import torch
-import wandb
 from accelerate import Accelerator
 from accelerate.logging import get_logger
 from accelerate.utils import set_seed
@@ -109,9 +108,8 @@ def build_model(args):
             "beta": args.beta,
             "entropy_loss_weight": args.entropy_loss_weight,
             "commitment_loss_weight": args.commitment_loss_weight,
-            "default_temp": args.quant_temp,
+            "quant_temp": args.quant_temp,
             "use_norm": args.use_norm,
-            "mcq_heads": args.mcq_heads,
         }
         return DiscreteTokenizer(**model_kwargs), model_kwargs
 
@@ -241,7 +239,6 @@ def main():
         mixed_precision = "fp16"
 
     accelerator = Accelerator(
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
         log_with="wandb",
         mixed_precision=mixed_precision,
     )
@@ -428,7 +425,6 @@ def main():
             "wandb": {
                 "entity": wandb_entity,
                 "name": args.name,
-                "settings": wandb.Settings(start_method="fork"),
             }
         },
     )
@@ -440,11 +436,17 @@ def main():
     os.makedirs(output_dir, exist_ok=True)
 
     checkpoint_path = os.path.join(output_dir, "checkpoint")
+    # The GAN losses report "total_loss"; Combined reports "total".
+    val_key = (
+        "val_total_loss"
+        if isinstance(loss_fn, (VQGANLoss, VAEGANLoss))
+        else "val_total"
+    )
     callbacks = [
         Logger(),
         Checkpoint(
             filepath=checkpoint_path,
-            monitor="val_total" if val_loader else "train_loss",
+            monitor=val_key if val_loader else "train_loss",
             save_best_only=True,
             mode="min",
         ),
@@ -629,12 +631,11 @@ def parse_args():
     parser.add_argument("--use_norm", action="store_true")
 
     # LFQ specific
-    parser.add_argument("--codebook_dim", type=int, default=256)
+    parser.add_argument("--codebook_dim", type=int, default=12)
     parser.add_argument("--codebook_size", type=int, default=4096)
     parser.add_argument("--entropy_loss_weight", type=float, default=0.1)
     parser.add_argument("--commitment_loss_weight", type=float, default=0.25)
     parser.add_argument("--quant_temp", type=float, default=0.01)
-    parser.add_argument("--mcq_heads", type=int, default=1)
 
     # Multi-stage schedule
     parser.add_argument("--stage1_epochs", type=int, default=50)

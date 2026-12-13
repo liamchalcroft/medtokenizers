@@ -1,5 +1,7 @@
 """MAISI tokenizer with NVIDIA model configuration."""
 
+import json
+import warnings
 from pathlib import Path
 from typing import Optional, Union
 
@@ -14,8 +16,8 @@ class MAISITokenizer(ContinuousTokenizer):
     To use published NVIDIA MAISI weights, first convert them with
     ``scripts/convert_maisi_to_hf.py`` and then load the converted checkpoint via
     :meth:`from_pretrained`. Note that NVIDIA MAISI model weights are distributed
-    under the NVIDIA Source Code License (NSCLv1), separate from this repository's
-    Apache-2.0 code license.
+    under the NVIDIA Source Code License (NSCLv1), separate from this library's
+    license.
     """
 
     DEFAULT_CONFIG = {
@@ -50,11 +52,18 @@ class MAISITokenizer(ContinuousTokenizer):
     def from_pretrained(
         cls, pretrained_model_name_or_path: str, **kwargs
     ) -> "MAISITokenizer":
-        """Load from local checkpoint."""
+        """Load a local checkpoint file or a directory written by ``save_pretrained``.
+
+        A directory's ``config.json`` is applied before ``kwargs``.
+        """
+        path = Path(pretrained_model_name_or_path)
+        config_path = path / cls.config_name
+        if path.is_dir() and config_path.exists():
+            with open(config_path) as f:
+                kwargs = {**json.load(f), **kwargs}
         return cls(pretrained=pretrained_model_name_or_path, **kwargs)
 
     def _load_pretrained(self, path: Union[str, Path]):
-        """Load weights from local path."""
         path = Path(path)
 
         if not path.exists():
@@ -64,18 +73,21 @@ class MAISITokenizer(ContinuousTokenizer):
                 "converted checkpoint."
             )
 
-        # Check if path is a directory (traditional HuggingFace format)
         if path.is_dir():
-            checkpoint_path = path / "pytorch_model.pt"
-            if not checkpoint_path.exists():
-                for name in ["model.pt", "tokenizer.pt", "vae.pt"]:
-                    if (path / name).exists():
-                        checkpoint_path = path / name
-                        break
-                else:
-                    raise FileNotFoundError(f"No checkpoint found in {path}")
+            candidates = [
+                self.weights_name,
+                "pytorch_model.pt",
+                "model.pt",
+                "tokenizer.pt",
+                "vae.pt",
+            ]
+            for name in candidates:
+                if (path / name).exists():
+                    checkpoint_path = path / name
+                    break
+            else:
+                raise FileNotFoundError(f"No checkpoint found in {path}")
         else:
-            # Path is directly a checkpoint file
             checkpoint_path = path
 
         # Converted MAISI checkpoints are plain state dicts (tensors only), optionally
@@ -86,7 +98,14 @@ class MAISITokenizer(ContinuousTokenizer):
         elif "model" in state_dict:
             state_dict = state_dict["model"]
 
-        self.load_state_dict(state_dict, strict=False)
+        missing, unexpected = self.load_state_dict(state_dict, strict=False)
+        if missing or unexpected:
+            warnings.warn(
+                f"Partial load from {checkpoint_path}: {len(missing)} missing keys "
+                f"(e.g. {missing[:3]}), {len(unexpected)} unexpected keys "
+                f"(e.g. {unexpected[:3]}).",
+                stacklevel=2,
+            )
 
     @staticmethod
     def get_training_config() -> dict:

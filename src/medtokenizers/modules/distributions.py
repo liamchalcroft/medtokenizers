@@ -97,8 +97,9 @@ class GaussianDistribution(torch.nn.Module):
     - Draws a latent via the reparameterization trick.
     - Computes a per-sample KL divergence from an ``N(0, I)`` prior.
 
-    The log-variance is clamped to ``[min_logvar, max_logvar]`` for numerical
-    stability before sampling and KL computation.
+    The log-variance is clamped to ``[min_logvar, max_logvar]``. The latent is
+    always a reparameterised sample, also in eval mode; use ``mean`` for
+    deterministic inference.
     """
 
     def __init__(self, min_logvar: float = -30.0, max_logvar: float = 20.0) -> None:
@@ -176,11 +177,6 @@ class GaussianDistribution(torch.nn.Module):
         mean, logvar = torch.chunk(parameters, 2, dim=1)
         logvar = torch.clamp(logvar, self.min_logvar, self.max_logvar)
 
-        # Compute KL divergence
         kl_loss = self.kl_divergence(mean, logvar)
-
-        # Sample latent
         z = self.sample(mean, logvar)
-
-        # Return: (latent, (kl_loss, (mean, logvar)))
         return z, (kl_loss, (mean, logvar))

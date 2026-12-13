@@ -28,7 +28,6 @@ import medmnist
 import numpy as np
 import torch
 import torch.nn.functional as F
-import wandb
 from accelerate import Accelerator
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -726,7 +725,6 @@ def main():
 
     # Create Accelerator for mixed precision, device management, and W&B logging
     accelerator = Accelerator(
-        gradient_accumulation_steps=args.gradient_accumulation_steps,
         log_with="wandb",
         mixed_precision="bf16" if args.mixed_precision else "no",
     )
@@ -835,7 +833,6 @@ def main():
             "wandb": {
                 "entity": args.wandb_entity,
                 "name": run_name,
-                "settings": wandb.Settings(start_method="fork"),
             }
         },
     )

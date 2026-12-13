@@ -164,14 +164,14 @@ class TestPreprocessingEdgeCases:
         # For values in [-1000, 1000], gradient should be 1/2000
         assert torch.allclose(ct.grad, torch.ones_like(ct) / 2000.0)
 
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
     def test_normalizer_device_consistency(self):
-        if torch.cuda.is_available():
-            normalizer = HounsfieldNormalizer().cuda()
-            ct = torch.randn(1, 1, 16, 16, device="cuda") * 500
+        normalizer = HounsfieldNormalizer().cuda()
+        ct = torch.randn(1, 1, 16, 16, device="cuda") * 500
 
-            normalized = normalizer(ct)
+        normalized = normalizer(ct)
 
-            assert normalized.device.type == "cuda"
+        assert normalized.device.type == "cuda"
 
 
 class TestRandomCrop3d:

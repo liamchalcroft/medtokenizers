@@ -1,9 +1,4 @@
-"""Utility functions for medtokenizers modules.
-
-This module provides foundational building blocks used across the tokenization
-pipeline, including differentiable rounding, numerical utilities, and
-normalization layers.
-"""
+"""Small shared helpers: compile-safe type checking, STE rounding, entropy, norms."""
 
 from __future__ import annotations
 
@@ -70,165 +65,40 @@ def jaxtyped_compile_safe(typechecker: Callable) -> Callable[[F_co], F_co]:
 
 
 class _RoundSTE(torch.autograd.Function):
-    """Straight-Through Estimator for rounding with AMP-safe gradients.
-
-    The straight-through estimator (STE) is a cornerstone technique for training
-    discrete representations. It solves a fundamental problem: rounding is
-    non-differentiable (gradient is zero almost everywhere), yet we need
-    gradients to flow through quantization during backpropagation.
-
-    The STE Solution
-    ----------------
-    Forward pass: y = round(x)  [discrete output]
-    Backward pass: dy/dx = 1    [pretend rounding was identity]
-
-    This "lie" works remarkably well in practice because:
-    1. The gradient direction is preserved (sign of error is correct)
-    2. Small input changes still produce proportional gradient signals
-    3. The network learns to produce inputs that round to good codes
-
-    AMP Stability
-    -------------
-    Under automatic mixed precision (float16), gradients can explode due to
-    the limited dynamic range. This implementation clips gradients to prevent
-    NaN/Inf propagation during training.
-
-    References:
-        Bengio et al. "Estimating or Propagating Gradients Through Stochastic
-        Neurons for Conditional Computation" (2013)
-    """
+    """Round in the forward pass; identity gradient (clamped to +-1e4) backward."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor) -> torch.Tensor:
-        """Round input to nearest integer."""
         return x.round()
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor) -> torch.Tensor:
-        """Pass gradients through with clipping for AMP stability.
-
-        Clipping bounds are set to ±1e4 which is well within float16 range
-        (max ~65504) while being large enough to not impede normal training.
-        """
         return grad_output.clamp(-1e4, 1e4)
 
 
 def round_ste(z: Float[torch.Tensor, ...]) -> Float[torch.Tensor, ...]:
-    """Round tensor with straight-through gradient estimator.
-
-    This is the primary quantization primitive used by FSQ and related methods.
-    During forward pass, values are rounded to nearest integers. During backward
-    pass, gradients flow through unchanged (identity gradient).
-
-    Args:
-        z: Input tensor of any shape. Values will be rounded to nearest integer.
-
-    Returns:
-        Rounded tensor with same shape and dtype as input. Gradients will
-        flow through as if this operation were the identity function.
-
-    Example:
-        >>> x = torch.tensor([1.2, 2.7, -0.3], requires_grad=True)
-        >>> y = round_ste(x)  # tensor([1., 3., -0.])
-        >>> y.sum().backward()
-        >>> x.grad  # tensor([1., 1., 1.]) -- gradient is 1 everywhere (STE)
-
-    Note:
-        For numerical stability under AMP, gradients are clipped to ±1e4.
-        This prevents overflow in float16 while preserving gradient direction.
-    """
+    """``round(z)`` with a straight-through (identity) gradient."""
     return _RoundSTE.apply(z)
 
 
 def log(t: Float[torch.Tensor, ...], eps: float = 1e-5) -> Float[torch.Tensor, ...]:
-    """Numerically stable logarithm with floor clamping.
-
-    Prevents log(0) = -inf by clamping input to minimum epsilon value.
-    Essential for entropy computations where probabilities may be zero.
-
-    Args:
-        t: Input tensor (typically probabilities in [0, 1])
-        eps: Minimum value to clamp to before log. Default 1e-5.
-
-    Returns:
-        log(max(t, eps)) - safe logarithm of input
-    """
+    """``log(max(t, eps))``."""
     return t.clamp(min=eps).log()
 
 
 def entropy(prob: Float[torch.Tensor, "... K"]) -> Float[torch.Tensor, ...]:
-    """Compute Shannon entropy of probability distribution.
-
-    H(p) = -Σ p_i * log(p_i)
-
-    Used in codebook utilization metrics and entropy-regularized quantization.
-    Higher entropy indicates more uniform codebook usage.
-
-    Args:
-        prob: Probability distribution over last dimension. Should sum to 1.
-
-    Returns:
-        Entropy value(s) with last dimension reduced.
-
-    Example:
-        >>> p_uniform = torch.tensor([0.25, 0.25, 0.25, 0.25])
-        >>> entropy(p_uniform)  # Maximum entropy
-        tensor(1.3863)
-        >>> p_peaked = torch.tensor([0.97, 0.01, 0.01, 0.01])
-        >>> entropy(p_peaked)  # Low entropy
-        tensor(0.1545)
-    """
+    """Shannon entropy (nats) over the last dimension."""
     return (-prob * log(prob)).sum(dim=-1)
 
 
 def nonlinearity(x: Float[torch.Tensor, ...]) -> Float[torch.Tensor, ...]:
-    """Swish/SiLU activation function: x * sigmoid(x).
-
-    The Swish activation (also called SiLU) provides smooth, non-monotonic
-    activation that often outperforms ReLU in deep networks. It's self-gated,
-    meaning the input modulates its own activation.
-
-    Properties:
-    - Smooth and differentiable everywhere
-    - Non-monotonic (has a global minimum at x ≈ -1.28)
-    - Unbounded above, bounded below (min ≈ -0.28)
-    - Approximately linear for large positive x
-
-    Args:
-        x: Input tensor of any shape
-
-    Returns:
-        x * sigmoid(x), same shape as input
-
-    Note:
-        Uses F.silu() which has optimized CUDA kernels and enables
-        better fusion with torch.compile().
-    """
+    """SiLU activation."""
     return F.silu(x)
 
 
 def Normalize(in_channels: int, num_groups: int = 32) -> nn.GroupNorm:
-    """Create GroupNorm layer with automatic group count adjustment.
-
-    GroupNorm normalizes over groups of channels, providing batch-size
-    independent normalization. This is crucial for medical imaging where
-    batch sizes are often 1-2 due to large 3D volumes.
-
-    The function automatically adjusts num_groups to be a divisor of
-    in_channels, ensuring valid GroupNorm configuration.
-
-    Args:
-        in_channels: Number of input channels
-        num_groups: Target number of groups (will be reduced if needed)
-
-    Returns:
-        GroupNorm layer with adjusted num_groups
-
-    Example:
-        >>> norm = Normalize(64)   # 32 groups of 2 channels each
-        >>> norm = Normalize(48)   # Adjusted to 16 groups of 3 channels
-        >>> norm = Normalize(17)   # Adjusted to 1 group (17 is prime)
-    """
+    """GroupNorm(eps=1e-6) with the largest group count <= ``num_groups`` that
+    divides ``in_channels``."""
     num_groups = min(num_groups, in_channels)
     while in_channels % num_groups != 0:
         num_groups -= 1
@@ -243,25 +113,8 @@ def validate_tensor_input(
     expected_channels: int,
     name: str = "encode",
 ) -> None:
-    """Validate input tensor shape, dtype, and properties at API boundaries.
-
-    Provides clear, actionable error messages for common mistakes. Use this
-    at encode/decode entry points to fail fast with helpful diagnostics.
-
-    Args:
-        x: Input tensor to validate
-        expected_dim: Expected spatial dimensionality (2 or 3)
-        expected_channels: Expected number of input channels
-        name: Name of the calling method (for error messages)
-
-    Raises:
-        TypeError: If x is not a tensor or has wrong dtype
-        ValueError: If x has wrong shape, dimensions, or contains NaN/Inf
-
-    Example:
-        >>> validate_tensor_input(x, expected_dim=3, expected_channels=1, name="encode")
-        >>> # Raises ValueError if x is not (B, 1, H, W, D) floating point tensor
-    """
+    """Raise ``TypeError``/``ValueError`` unless ``x`` is a finite floating-point
+    ``(B, expected_channels, *spatial)`` tensor with ``expected_dim`` spatial axes."""
     if not isinstance(x, torch.Tensor):
         raise TypeError(
             f"{name}() expected torch.Tensor, got {type(x).__name__}. "
@@ -293,14 +146,10 @@ def validate_tensor_input(
             f"got {actual_channels}. Check your model's in_channels parameter."
         )
 
-    # Check for NaN/Inf
-    if torch.isnan(x).any():
+    # One reduction (and one host sync) for both checks.
+    if not torch.isfinite(x).all():
+        kind = "NaN" if torch.isnan(x).any() else "Inf"
         raise ValueError(
-            f"{name}() received input containing NaN values. "
-            "Check your data preprocessing pipeline."
-        )
-    if torch.isinf(x).any():
-        raise ValueError(
-            f"{name}() received input containing Inf values. "
+            f"{name}() received input containing {kind} values. "
             "Check your data preprocessing pipeline."
         )

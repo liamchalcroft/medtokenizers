@@ -6,31 +6,11 @@
 # The Encoder/Decoder/ResnetBlock/AttnBlock/Upsample/Downsample structure and the
 # nonlinearity/Normalize helpers follow that implementation (here generalized to 2D/3D).
 # See THIRD_PARTY_NOTICES.md for details.
-"""Neural network layers for encoder-decoder architectures.
+"""2D/3D convolutional encoder/decoder building blocks.
 
-This module provides the building blocks for VAE/VQ-VAE encoder and decoder
-networks, with full support for both 2D and 3D volumetric data. The design
-prioritizes memory efficiency and throughput for large medical imaging volumes.
-
-Architecture Philosophy
------------------------
-The encoder-decoder follows a U-Net-like progressive resolution structure:
-- Encoder: progressively downsamples while increasing channel depth
-- Decoder: progressively upsamples while decreasing channel depth
-- Skip connections are NOT used (unlike U-Net) to enable latent manipulation
-
-Memory Optimization
--------------------
-For 3D medical images, memory is often the bottleneck. This module implements:
-1. **Channels-last memory format**: Improves cache locality for convolutions
-2. **Gradient checkpointing**: Trades compute for VRAM during training
-3. **Efficient upsampling**: Uses F.interpolate instead of repeat_interleave
-
-Performance Tips
-----------------
-- For 3D volumes, always use `torch.channels_last_3d` memory format
-- Enable checkpointing for volumes > 128³ during training
-- Use `torch.backends.cudnn.benchmark = True` for consistent input sizes
+Convolution weights are created in channels-last layout; call
+``model.to(memory_format=torch.channels_last_3d)`` to run activations in the
+same layout.
 """
 
 from __future__ import annotations
@@ -62,34 +42,7 @@ def get_conv(
     padding: int = 0,
     **kwargs,
 ) -> nn.Module:
-    """Factory for 2D/3D convolutions with optimal memory format.
-
-    Creates Conv2d or Conv3d based on spatial dimensionality. For 3D,
-    initializes weights in channels_last_3d format for improved cuDNN
-    kernel selection and cache efficiency on NVIDIA GPUs.
-
-    The channels-last format stores tensors as NHWDC instead of NCHWD,
-    which aligns better with cuDNN's internal representations and can
-    provide 20-40% throughput improvements for 3D convolutions.
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-        in_channels: Number of input channels
-        out_channels: Number of output channels
-        kernel_size: Convolution kernel size
-        stride: Convolution stride (default: 1)
-        padding: Convolution padding (default: 0)
-        **kwargs: Additional arguments passed to Conv2d/Conv3d
-
-    Returns:
-        Conv2d or Conv3d module with optimal memory layout
-
-    Example:
-        >>> conv = get_conv(3, 64, 128, kernel_size=3, padding=1)
-        >>> x = torch.randn(1, 64, 32, 32, 32)
-        >>> x = x.to(memory_format=torch.channels_last_3d)
-        >>> y = conv(x)  # Stays in channels_last_3d format
-    """
+    """``nn.Conv2d``/``nn.Conv3d`` with channels-last weights."""
     if dim == 2:
         conv = nn.Conv2d(
             in_channels, out_channels, kernel_size, stride, padding, **kwargs
@@ -105,18 +58,8 @@ def get_conv(
 
 
 def get_padding(dim: SpatialDim) -> tuple[int, ...]:
-    """Get asymmetric padding for strided convolutions.
-
-    When using stride=2 with kernel_size=3, we need asymmetric padding
-    to ensure output size is exactly input_size // 2. This pads only
-    the "end" of each spatial dimension.
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-
-    Returns:
-        Padding tuple for F.pad (reversed order: last dim first)
-    """
+    """``F.pad`` padding of one voxel at the end of each spatial axis, so a
+    stride-2, kernel-3 conv halves even sizes exactly."""
     # F.pad format: (left, right, top, bottom[, front, back])
     if dim == 2:
         return (0, 1, 0, 1)  # H and W padding
@@ -125,29 +68,7 @@ def get_padding(dim: SpatialDim) -> tuple[int, ...]:
 
 
 class Upsample(nn.Module):
-    """Learnable upsampling via nearest-neighbor interpolation + convolution.
-
-    Upsamples spatial dimensions by 2x using nearest-neighbor interpolation,
-    then applies a 3x3 convolution to learn smooth upsampling patterns.
-    This is preferred over transposed convolution to avoid checkerboard
-    artifacts.
-
-    Why not TransposedConv?
-    -----------------------
-    Transposed convolutions with stride=2 create overlapping output regions
-    that can cause checkerboard artifacts. Nearest-neighbor + conv avoids
-    this by ensuring uniform spatial coverage.
-
-    Implementation Note
-    -------------------
-    Uses F.interpolate instead of repeat_interleave for efficiency.
-    F.interpolate dispatches to optimized CUDA kernels and avoids
-    creating intermediate tensors.
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-        in_channels: Number of input/output channels
-    """
+    """2x nearest-neighbour upsampling followed by a 3x3 conv."""
 
     def __init__(self, dim: SpatialDim, in_channels: int) -> None:
         super().__init__()
@@ -158,36 +79,12 @@ class Upsample(nn.Module):
     def forward(
         self, x: Float[torch.Tensor, "batch channels *spatial"]
     ) -> Float[torch.Tensor, "batch channels *spatial_upsampled"]:
-        """Upsample input by 2x in all spatial dimensions.
-
-        Args:
-            x: Input tensor of shape (B, C, H, W) or (B, C, H, W, D)
-
-        Returns:
-            Upsampled tensor with spatial dims doubled
-        """
-        # F.interpolate is faster than repeat_interleave and uses less memory
         x = F.interpolate(x, scale_factor=self._scale_factor, mode="nearest")
         return self.conv(x)
 
 
 class Downsample(nn.Module):
-    """Strided convolution for 2x spatial downsampling.
-
-    Downsamples by factor of 2 using stride-2 convolution with asymmetric
-    padding. This learns spatial aggregation patterns rather than using
-    fixed pooling operations.
-
-    Why Strided Conv Over Pooling?
-    ------------------------------
-    1. Learnable: Can adapt to data-specific downsampling patterns
-    2. More expressive: Not limited to max/avg operations
-    3. Consistent with encoder design: Uses same conv blocks throughout
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-        in_channels: Number of input/output channels
-    """
+    """2x downsampling by a stride-2 3x3 conv (asymmetric end padding)."""
 
     def __init__(self, dim: SpatialDim, in_channels: int) -> None:
         super().__init__()
@@ -199,45 +96,15 @@ class Downsample(nn.Module):
     def forward(
         self, x: Float[torch.Tensor, "batch channels *spatial"]
     ) -> Float[torch.Tensor, "batch channels *spatial_downsampled"]:
-        """Downsample input by 2x in all spatial dimensions.
-
-        Args:
-            x: Input tensor of shape (B, C, H, W) or (B, C, H, W, D)
-
-        Returns:
-            Downsampled tensor with spatial dims halved
-        """
         # Asymmetric padding for exact 2x downsampling
         x = F.pad(x, self._padding, mode="constant", value=0)
         return self.conv(x)
 
 
 class ResnetBlock(nn.Module):
-    """Pre-activation residual block with GroupNorm.
-
-    Implements the "full pre-activation" residual block design where
-    normalization and activation precede each convolution. This provides
-    better gradient flow and is standard in modern autoencoder architectures.
-
-    Block Structure
-    ---------------
-    ```
-    x ─────────────────────────────┐
-    │                              │
-    ├─> GroupNorm -> Swish -> Conv ├──> (+)
-    │                              │
-    └─> GroupNorm -> Swish -> Conv ┘
-           └── Dropout ──┘
-    ```
-
-    If in_channels != out_channels, a 1x1 conv is applied to the shortcut.
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-        in_channels: Number of input channels
-        out_channels: Number of output channels (default: same as input)
-        dropout: Dropout probability (default: 0.0)
-    """
+    """Pre-activation residual block:
+    ``shortcut(x) + conv2(dropout(act(norm2(conv1(act(norm1(x)))))))``,
+    with a 1x1 conv shortcut when the channel count changes."""
 
     def __init__(
         self,
@@ -267,14 +134,6 @@ class ResnetBlock(nn.Module):
     def forward(
         self, x: Float[torch.Tensor, "batch channels *spatial"]
     ) -> Float[torch.Tensor, "batch channels_out *spatial"]:
-        """Apply residual block transformation.
-
-        Args:
-            x: Input tensor
-
-        Returns:
-            Residual output: shortcut(x) + conv2(conv1(x))
-        """
         h = self.norm1(x)
         h = nonlinearity(h)
         h = self.conv1(h)
@@ -288,28 +147,8 @@ class ResnetBlock(nn.Module):
 
 
 class AttnBlock(nn.Module):
-    """Self-attention block with efficient scaled dot-product attention.
-
-    Applies multi-head self-attention over spatial dimensions to capture
-    long-range dependencies. Uses PyTorch's optimized scaled_dot_product_attention
-    which automatically selects the best kernel (Flash Attention when available).
-
-    When to Use Attention
-    ---------------------
-    Attention is computationally expensive (O(n²) in spatial size), so it's
-    typically only used at lower resolutions (e.g., 32x32 or 16x16) where
-    the spatial dimension is small enough to be tractable.
-
-    Memory Considerations
-    ---------------------
-    For 3D volumes, attention at full resolution is usually infeasible.
-    Consider using attention only at the bottleneck resolution or using
-    more efficient variants like linear attention.
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-        in_channels: Number of input/output channels
-    """
+    """Single-head self-attention over all spatial positions, with a residual
+    connection. Cost is quadratic in the number of voxels."""
 
     def __init__(self, dim: SpatialDim, in_channels: int) -> None:
         super().__init__()
@@ -326,14 +165,6 @@ class AttnBlock(nn.Module):
     def forward(
         self, x: Float[torch.Tensor, "batch channels *spatial"]
     ) -> Float[torch.Tensor, "batch channels *spatial"]:
-        """Apply self-attention over spatial dimensions.
-
-        Args:
-            x: Input tensor
-
-        Returns:
-            Attention output with residual connection: x + attn(x)
-        """
         h_ = self.norm(x)
         q, k, v = self.q(h_), self.k(h_), self.v(h_)
 
@@ -366,46 +197,19 @@ class AttnBlock(nn.Module):
 
 
 class Encoder(nn.Module):
-    """Progressive encoder for VAE/VQ-VAE architectures.
+    """Convolutional encoder.
 
-    The encoder progressively downsamples the input while increasing
-    channel depth, producing a low-resolution, high-channel latent
-    representation suitable for quantization or sampling.
+    Level ``i`` has ``num_res_blocks`` residual blocks with
+    ``channels * channels_mult[i]`` channels; the first
+    ``log2(spatial_compression / patch_size)`` levels end with a 2x downsample.
+    Attention follows each block at levels whose resolution is in
+    ``attn_resolutions`` (tracked from ``resolution``).
 
-    Architecture Overview
-    ---------------------
-    ::
-
-        Input (H, W, D) -> conv_in -> [ResBlock x N] -> Downsample ->
-                                      [ResBlock x N] -> Downsample ->
-                                      ...
-                                      [ResBlock x N] -> (optional mid) ->
-                                      norm -> Swish -> conv_out -> Latent
-
-    Each resolution level contains:
-    - N residual blocks (increasing channel depth)
-    - Optional attention blocks (at specified resolutions)
-    - Downsampling (except at the last level)
-
-    Memory Optimization
-    -------------------
-    For large 3D volumes, enable gradient checkpointing to trade compute
-    for memory. This recomputes intermediate activations during backward
-    pass instead of storing them.
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-        in_channels: Number of input channels
-        channels: Base channel count (multiplied by channels_mult)
-        channels_mult: Channel multiplier for each resolution level
-        num_res_blocks: Number of residual blocks per resolution
-        attn_resolutions: Resolutions at which to apply attention
-        dropout: Dropout probability
-        resolution: Input resolution (for attention calculations)
-        z_channels: Output latent channels
-        spatial_compression: Total spatial compression factor
-        use_checkpointing: Enable gradient checkpointing (default: False)
-        **kwargs: Additional config (use_encoder_mid, patch_size, etc.)
+    Keyword-only options in ``kwargs``: ``use_encoder_mid`` (mid res/attn blocks,
+    default True; MAISI has none), ``use_output_nonlinearity`` (default True),
+    ``patch_size``/``patch_method``/``voronoi_jitter`` (fixed spatial-to-channel
+    compression before ``conv_in``, see :class:`SpatialCompressor`).
+    ``use_checkpointing`` enables activation checkpointing of residual blocks.
     """
 
     def __init__(
@@ -442,7 +246,7 @@ class Encoder(nn.Module):
                 patch_size,
                 kwargs.get("patch_method", "haar"),
                 dim,
-                resolution=kwargs.get("resolution", None),
+                resolution=resolution,
                 voronoi_jitter=kwargs.get("voronoi_jitter", 0.0),
             )
         else:
@@ -519,18 +323,6 @@ class Encoder(nn.Module):
     def forward(
         self, x: Float[torch.Tensor, "batch channels *spatial"]
     ) -> Float[torch.Tensor, "batch z_channels *spatial_compressed"]:
-        """Encode input to latent representation.
-
-        Args:
-            x: Input tensor of shape (B, C, H, W) or (B, C, H, W, D)
-
-        Returns:
-            Latent tensor with reduced spatial dimensions
-        """
-        # Note: channels_last conversion removed - it confuses torch.compile
-        # Use model.to(memory_format=torch.channels_last_3d) at model level instead
-
-        # Optional spatial compression
         x = self.compressor(x)
 
         # Initial convolution
@@ -559,50 +351,15 @@ class Encoder(nn.Module):
             h = nonlinearity(h)
         h = self.conv_out(h)
 
-        # NOTE: We intentionally do NOT call h.contiguous() here.
-        # The tensor remains in channels_last_3d format, which is optimal for:
-        # 1. The downstream quant_conv (1x1 conv, format-agnostic)
-        # 2. The decoder (also uses channels_last_3d internally)
-        # Only the final model output should be converted to contiguous if needed.
-
         return h
 
 
 class Decoder(nn.Module):
-    """Progressive decoder for VAE/VQ-VAE architectures.
+    """Convolutional decoder mirroring :class:`Encoder`.
 
-    The decoder progressively upsamples the latent representation while
-    decreasing channel depth, reconstructing the original input dimensions.
-    Mirrors the encoder structure in reverse.
-
-    Architecture Overview
-    ---------------------
-    ::
-
-        Latent -> conv_in -> [mid blocks] ->
-                  [ResBlock x N] -> Upsample ->
-                  [ResBlock x N] -> Upsample ->
-                  ...
-                  [ResBlock x N] -> norm -> Swish -> conv_out -> Output
-
-    NVIDIA MAISI Compatibility
-    --------------------------
-    The MAISI decoder has non-uniform block counts per stage ([2, 2, 0]).
-    This is controlled by the `decoder_blocks_per_stage` argument.
-
-    Args:
-        dim: Spatial dimensionality (2 or 3)
-        out_channels: Number of output channels
-        channels: Base channel count
-        channels_mult: Channel multiplier for each resolution level
-        num_res_blocks: Default number of residual blocks per resolution
-        attn_resolutions: Resolutions at which to apply attention
-        dropout: Dropout probability
-        resolution: Output resolution
-        z_channels: Input latent channels
-        spatial_compression: Total spatial compression factor
-        use_checkpointing: Enable gradient checkpointing (default: False)
-        **kwargs: Additional config (decoder_blocks_per_stage, patch_size, etc.)
+    Mid blocks are always present. ``decoder_blocks_per_stage`` (in ``kwargs``)
+    overrides ``num_res_blocks`` per level, e.g. MAISI's ``[2, 2, 0]``. The
+    output is made contiguous for 3D.
     """
 
     def __init__(
@@ -639,7 +396,7 @@ class Decoder(nn.Module):
                 patch_size,
                 kwargs.get("patch_method", "haar"),
                 dim,
-                resolution=kwargs.get("resolution", None),
+                resolution=resolution,
                 voronoi_jitter=kwargs.get("voronoi_jitter", 0.0),
                 out_channels=out_channels,
             )
@@ -654,7 +411,7 @@ class Decoder(nn.Module):
 
         # Input convolution (from latent)
         block_in = channels * channels_mult[self.num_resolutions - 1]
-        curr_res = (resolution // patch_size) // 2 ** (self.num_resolutions - 1)
+        curr_res = (resolution // patch_size) // 2**self.num_upsamples
         self.conv_in = get_conv(dim, z_channels, block_in, 3, 1, 1)
 
         # Middle blocks (always present in decoder)
@@ -718,17 +475,6 @@ class Decoder(nn.Module):
     def forward(
         self, z: Float[torch.Tensor, "batch z_channels *spatial_compressed"]
     ) -> Float[torch.Tensor, "batch channels *spatial"]:
-        """Decode latent representation to output.
-
-        Args:
-            z: Latent tensor
-
-        Returns:
-            Reconstructed output tensor
-        """
-        # Note: channels_last conversion removed - it confuses torch.compile
-        # Use model.to(memory_format=torch.channels_last_3d) at model level instead
-
         h = self.conv_in(z)
 
         # Middle blocks
@@ -754,11 +500,6 @@ class Decoder(nn.Module):
             h = nonlinearity(h)
         h = self.conv_out(h)
 
-        # Apply decompression (if any) then convert to contiguous.
-        # We convert to contiguous here because this is the FINAL model output
-        # that users will receive. Unlike the Encoder output (which stays in
-        # channels_last_3d for the decoder), the Decoder output should be in
-        # standard contiguous format for user convenience and compatibility.
         h = self.decompressor(h)
         if self.dim == 3:
             h = h.contiguous()
