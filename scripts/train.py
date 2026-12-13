@@ -16,7 +16,6 @@ import warnings
 from pathlib import Path
 
 import torch
-import wandb
 from accelerate import Accelerator
 from accelerate.logging import get_logger
 from accelerate.utils import set_seed
@@ -426,7 +425,6 @@ def main():
             "wandb": {
                 "entity": wandb_entity,
                 "name": args.name,
-                "settings": wandb.Settings(start_method="fork"),
             }
         },
     )

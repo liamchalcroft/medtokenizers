@@ -28,7 +28,6 @@ import medmnist
 import numpy as np
 import torch
 import torch.nn.functional as F
-import wandb
 from accelerate import Accelerator
 from torch.utils.data import DataLoader, TensorDataset
 
@@ -834,7 +833,6 @@ def main():
             "wandb": {
                 "entity": args.wandb_entity,
                 "name": run_name,
-                "settings": wandb.Settings(start_method="fork"),
             }
         },
     )
