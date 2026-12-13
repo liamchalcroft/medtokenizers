@@ -34,10 +34,9 @@ dependencies = [
     "torchvision>=0.23.0",
     "huggingface-hub>=0.19.0",
     "transformers>=4.30.0",
-    "medrs>=0.2.0",
+    "medrs>=0.3.0",  # .jvol format version 2
     "lpips>=0.1.4",
-    # medrs reads NIfTI but has no array-to-image constructor, so `save_nifti`
-    # writes through nibabel.
+    # `save_nifti` writes through nibabel.
     "nibabel>=5.3.3",
 ]
 

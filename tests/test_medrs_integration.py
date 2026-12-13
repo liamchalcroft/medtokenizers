@@ -143,18 +143,16 @@ class TestMedrsCoreFunctions:
         right_mean = tensor[16:, :, :].mean()
         assert left_mean > right_mean
 
-    def test_rescale_intensity_normalizes(self):
-        """Test medrs.rescale_intensity normalizes to specified range."""
+    def test_rescale_normalizes(self):
+        """Test NiftiImage.rescale maps the value range onto [0, 1]."""
         vol = np.linspace(0, 1000, 64 * 64 * 64).reshape(64, 64, 64).astype(np.float32)
         affine = np.eye(4, dtype=np.float32)
         img = medrs.NiftiImage(vol, affine)
 
-        # Normalize to [0, 1] - medrs uses output_range keyword argument
-        normalized = medrs.rescale_intensity(img, output_range=(0.0, 1.0))
-        tensor = normalized.to_torch()
+        tensor = img.rescale(0.0, 1.0).to_torch()
 
-        assert tensor.min().item() >= 0.0
-        assert tensor.max().item() <= 1.0
+        assert tensor.min().item() == pytest.approx(0.0)
+        assert tensor.max().item() == pytest.approx(1.0)
 
     def test_crop_or_pad_changes_shape(self):
         """Test crop_or_pad changes volume shape."""

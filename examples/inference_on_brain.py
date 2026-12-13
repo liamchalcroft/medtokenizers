@@ -37,7 +37,7 @@ def load_nifti_volume(nifti_path: str) -> tuple[torch.Tensor, dict]:
     """
     print(f"Loading {nifti_path}...")
     img = medrs.load(nifti_path)
-    tensor = img.to_torch_with_dtype_and_device(dtype=torch.float32)
+    tensor = img.to_torch("float32")
 
     # Get metadata for later saving
     metadata = {

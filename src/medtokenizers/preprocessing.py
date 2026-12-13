@@ -189,9 +189,7 @@ def load_nifti(path: Union[str, Path]) -> tuple[np.ndarray, dict]:
     """
     img = medrs.load(str(path))
 
-    # Get volume data
-    tensor = img.to_torch_with_dtype_and_device(dtype=torch.float32)
-    volume = tensor.numpy()
+    volume = img.to_numpy("float32", copy=True)
 
     metadata = {
         "original_shape": volume.shape,
@@ -209,8 +207,7 @@ def save_nifti(
 ) -> None:
     """Save a volume as a NIfTI file.
 
-    medrs reads NIfTI but offers no array-to-image constructor, so writing goes
-    through nibabel.
+    Writing goes through nibabel.
 
     Args:
         volume: Volume data (numpy array or torch tensor)
