@@ -249,7 +249,13 @@ class ContinuousTokenizer(BaseTokenizer):
 
 # Extra keyword arguments forwarded to Encoder/Decoder.
 _LAYER_KWARGS = frozenset(
-    {"patch_size", "patch_method", "voronoi_jitter", "use_checkpointing"}
+    {
+        "upsample_mode",
+        "patch_size",
+        "patch_method",
+        "voronoi_jitter",
+        "use_checkpointing",
+    }
 )
 
 

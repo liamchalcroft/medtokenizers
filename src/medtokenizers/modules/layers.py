@@ -68,10 +68,19 @@ def get_padding(dim: SpatialDim) -> tuple[int, ...]:
 
 
 class Upsample(nn.Module):
-    """2x nearest-neighbour upsampling followed by a 3x3 conv."""
+    """2x upsampling followed by a 3x3 conv.
 
-    def __init__(self, dim: SpatialDim, in_channels: int) -> None:
+    ``mode`` is ``"nearest"`` or ``"linear"`` (bilinear in 2D, trilinear in 3D).
+    """
+
+    def __init__(
+        self, dim: SpatialDim, in_channels: int, mode: str = "nearest"
+    ) -> None:
         super().__init__()
+        if mode not in ("nearest", "linear"):
+            raise ValueError(f"mode must be 'nearest' or 'linear', got {mode!r}")
+        linear = "trilinear" if dim == 3 else "bilinear"
+        self._mode = linear if mode == "linear" else mode
         self.conv = get_conv(dim, in_channels, in_channels, 3, 1, 1)
         self.dim = dim
         self._scale_factor: tuple[int, ...] = (2, 2, 2) if dim == 3 else (2, 2)
@@ -79,7 +88,7 @@ class Upsample(nn.Module):
     def forward(
         self, x: Float[torch.Tensor, "batch channels *spatial"]
     ) -> Float[torch.Tensor, "batch channels *spatial_upsampled"]:
-        x = F.interpolate(x, scale_factor=self._scale_factor, mode="nearest")
+        x = F.interpolate(x, scale_factor=self._scale_factor, mode=self._mode)
         return self.conv(x)
 
 
@@ -458,7 +467,9 @@ class Decoder(nn.Module):
             up.block = block
             up.attn = attn
             if i_level >= (self.num_resolutions - self.num_upsamples):
-                up.upsample = Upsample(dim, block_in)
+                up.upsample = Upsample(
+                    dim, block_in, mode=kwargs.get("upsample_mode", "nearest")
+                )
                 curr_res = curr_res * 2
             self.up.insert(0, up)
 
