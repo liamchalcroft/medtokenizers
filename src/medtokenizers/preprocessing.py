@@ -177,6 +177,35 @@ def unpad(
     return unpadded
 
 
+#: Order in which :func:`fold_slices` stacks the pixels of each 2x2 cell: every step is one pixel.
+_FOLD = ((0, 0), (0, 1), (1, 1), (1, 0))
+
+
+def fold_slices(x: torch.Tensor) -> torch.Tensor:
+    """Turn each slice into 4 interleaved half-resolution slices.
+
+    ``(..., D, H, W)`` with even ``H`` and ``W`` becomes ``(..., 4 D, H / 2, W / 2)``; no
+    information is lost (:func:`unfold_slices` inverts it). A tokenizer with 4x4x4 blocks then
+    codes 1x8x8 blocks of the original at the same number of tokens. That suits thick slices,
+    whose neighbours have little in common: roughly from a slice spacing of 4 pixels. The
+    tokenizer should be trained on folded scans.
+    """
+    if x.shape[-1] % 2 or x.shape[-2] % 2:
+        raise ValueError(f"height and width must be even, got {tuple(x.shape[-2:])}")
+    return torch.stack([x[..., a::2, b::2] for a, b in _FOLD], dim=-3).flatten(-4, -3)
+
+
+def unfold_slices(x: torch.Tensor) -> torch.Tensor:
+    """Invert :func:`fold_slices`."""
+    if x.shape[-3] % 4:
+        raise ValueError(f"depth must be a multiple of 4, got {x.shape[-3]}")
+    x = x.unflatten(-3, (-1, 4))
+    out = x.new_empty(*x.shape[:-3], 2 * x.shape[-2], 2 * x.shape[-1])
+    for k, (a, b) in enumerate(_FOLD):
+        out[..., a::2, b::2] = x[..., k, :, :]
+    return out
+
+
 def load_nifti(path: Union[str, Path]) -> tuple[np.ndarray, dict]:
     """Load a NIfTI file using medrs.
 
