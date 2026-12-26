@@ -379,3 +379,20 @@ class TestNiftiRoundTrip:
 
         assert loaded.shape == volume.shape
         assert metadata["original_shape"] == volume.shape
+
+
+def test_fold_slices_is_lossless_and_keeps_slices_apart() -> None:
+    from medtokenizers.preprocessing import fold_slices, unfold_slices
+
+    x = torch.rand(2, 1, 3, 8, 6)
+    y = fold_slices(x)
+    assert y.shape == (2, 1, 12, 4, 3)
+    assert torch.equal(unfold_slices(y), x)
+    # a block of 4 folded slices holds one original slice only
+    assert torch.equal(
+        y[:, :, 4:8].flatten(2).sort().values, x[:, :, 1].flatten(2).sort().values
+    )
+    with pytest.raises(ValueError, match="even"):
+        fold_slices(torch.rand(3, 7, 8))
+    with pytest.raises(ValueError, match="multiple of 4"):
+        unfold_slices(torch.rand(3, 4, 4))

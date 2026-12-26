@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `MAISITokenizer` decoded NVIDIA's weights wrongly: its decoder upsampled with
+  nearest-neighbour interpolation, while NVIDIA's uses trilinear. The encoder
+  was right. A test now compares the whole network with MONAI's
+  `AutoencoderKlMaisi`. Models saved with `convert_maisi_to_hf.py` need
+  converting again.
+
+### Added
+
+- `upsample_mode` (`"nearest"`, the default, or `"linear"`) for the decoders of
+  `ContinuousTokenizer` and `DiscreteTokenizer`.
+- `preprocessing.fold_slices` and `unfold_slices`: a 4x4x4 tokenizer codes 1x8x8
+  blocks of thick-slice scans, at the same number of tokens.
+- `MultiScale(dim=2)` accepts volumes and judges their slices; losses take it as
+  `discriminator_config={"dim": 2}`. A 3D discriminator skips volumes with fewer
+  than 24 slices, and now warns when it does.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

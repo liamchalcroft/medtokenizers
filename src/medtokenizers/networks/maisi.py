@@ -39,6 +39,7 @@ class MAISITokenizer(ContinuousTokenizer):
         # NVIDIA MAISI-specific architecture settings
         "use_encoder_mid": False,  # NVIDIA encoder has no mid blocks
         "decoder_blocks_per_stage": [2, 2, 0],  # NVIDIA decoder: up.0=2, up.1=2, up.2=0
+        "upsample_mode": "linear",  # NVIDIA decoder interpolates trilinearly
     }
 
     def __init__(self, pretrained: Optional[str] = None, **kwargs):

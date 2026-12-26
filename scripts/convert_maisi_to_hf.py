@@ -55,6 +55,7 @@ def create_maisi_compatible_vae() -> ContinuousTokenizer:
         use_encoder_mid=False,
         use_output_nonlinearity=False,
         decoder_blocks_per_stage=[2, 2, 0],
+        upsample_mode="linear",
         separate_quant_conv=True,
         name="MAISI-VAE",
     )

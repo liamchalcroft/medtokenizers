@@ -13,6 +13,7 @@ import torch
 
 from medtokenizers.networks import MAISITokenizer
 from medtokenizers.networks.continuous import NetworkEval
+from medtokenizers.networks.nvidia_maisi import convert_nvidia_weights
 
 
 @pytest.fixture
@@ -136,3 +137,42 @@ def test_maisi_load_real_pretrained_weights() -> None:  # pragma: no cover
     """Documents loading real converted MAISI weights (skipped in CI)."""
     model = MAISITokenizer.from_pretrained("weights/maisi_converted")
     assert model.formulation == "VAE"
+
+
+@pytest.mark.parametrize("seed", [0, 1])
+def test_converted_weights_reproduce_monai(seed: int) -> None:
+    """With the same (random) weights, encoder and decoder match NVIDIA's network."""
+    module = pytest.importorskip(
+        "monai.apps.generation.maisi.networks.autoencoderkl_maisi", exc_type=Exception
+    )
+    torch.manual_seed(seed)
+    reference = module.AutoencoderKlMaisi(
+        spatial_dims=3,
+        in_channels=1,
+        out_channels=1,
+        latent_channels=4,
+        num_channels=[32, 64, 128],
+        num_res_blocks=[2, 2, 2],
+        norm_num_groups=32,
+        norm_eps=1e-6,
+        attention_levels=[False] * 3,
+        with_encoder_nonlocal_attn=False,
+        with_decoder_nonlocal_attn=False,
+        use_checkpointing=False,
+        use_convtranspose=False,
+        norm_float16=False,
+        num_splits=1,
+        dim_split=1,
+    ).eval()
+    model = MAISITokenizer(channels=32, resolution=32).eval()
+    converted = convert_nvidia_weights(reference.state_dict())
+    assert set(converted) == set(model.state_dict())
+    model.load_state_dict(converted)
+
+    x = torch.rand(1, 1, 16, 24, 20)
+    with torch.no_grad():
+        latent = reference.encode(x)[0]
+        torch.testing.assert_close(model.encode(x)[0], latent, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            model.decode(latent), reference.decode(latent), atol=1e-4, rtol=1e-4
+        )
