@@ -489,6 +489,7 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># NVIDIA MAISI-specific architecture settings</span>
         <span class="s2">"use_encoder_mid"</span><span class="p">:</span> <span class="kc">False</span><span class="p">,</span>  <span class="c1"># NVIDIA encoder has no mid blocks</span>
         <span class="s2">"decoder_blocks_per_stage"</span><span class="p">:</span> <span class="p">[</span><span class="mi">2</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span>  <span class="c1"># NVIDIA decoder: up.0=2, up.1=2, up.2=0</span>
+        <span class="s2">"upsample_mode"</span><span class="p">:</span> <span class="s2">"linear"</span><span class="p">,</span>  <span class="c1"># NVIDIA decoder interpolates trilinearly</span>
     <span class="p">}</span>
 
 <div class="viewcode-block" id="MAISITokenizer.__init__">
@@ -608,7 +609,7 @@ window.runMermaid = runMermaid;</script>
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, Liam Chalcroft.
-      <span class="lastupdated">Last updated on Dec 13, 2026.
+      <span class="lastupdated">Last updated on Dec 26, 2026.
       </span></p>
   </div>
 
