@@ -34,14 +34,20 @@ class _GANLossBase(nn.Module):
     ) -> None:
         """Instantiate the discriminator and its auxiliary losses.
 
+        ``discriminator_config`` goes to :class:`MultiScale`; ``{"dim": 2}`` judges the
+        slices of a volume rather than 3D patches.
+
         When ``adversarial_weight <= 0`` the discriminator is skipped entirely
         (saves memory) and all adversarial sub-losses are disabled.
         """
         self.has_discriminator = adversarial_weight > 0
         if self.has_discriminator:
-            disc_config = discriminator_config or {}
             self.discriminator = MultiScale(
-                dim=dim, input_channels=input_channels, **disc_config
+                **{
+                    "dim": dim,
+                    "input_channels": input_channels,
+                    **(discriminator_config or {}),
+                }
             )
             self.adversarial_loss = Adversarial(loss_type="hinge")
 

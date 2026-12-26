@@ -57,7 +57,12 @@ def _patchgan_min_input(n_layers: int) -> int:
 
 
 class MultiScale(nn.Module):
-    """Multi-scale discriminator operating at multiple resolutions."""
+    """Multi-scale discriminator operating at multiple resolutions.
+
+    With ``dim=2`` it also takes volumes ``(batch, channels, depth, height, width)`` and
+    judges each slice of the first spatial axis. A 3D discriminator needs 24 voxels on
+    every side at the default ``n_layers``, so it ignores stacks of fewer slices.
+    """
 
     def __init__(
         self,
@@ -81,11 +86,13 @@ class MultiScale(nn.Module):
         )
         self.downsample = nn.AvgPool2d(3, 2, 1) if dim == 2 else nn.AvgPool3d(3, 2, 1)
         self._min_input = _patchgan_min_input(n_layers)
+        self._dim = dim
+        self._warned = False
 
     @jaxtyped_compile_safe(beartype)
     def forward(
         self, x: Float[torch.Tensor, "batch channels ..."]
-    ) -> list[Float[torch.Tensor, "batch 1 ..."]]:
+    ) -> list[Float[torch.Tensor, "judged 1 ..."]]:
         """Run each scale while the downsampled input remains large enough.
 
         For normal inputs every scale runs and the outputs have strictly
@@ -98,8 +105,20 @@ class MultiScale(nn.Module):
 
         Returns:
             A list of per-scale discriminator outputs, ordered from the
-            highest resolution to the lowest.
+            highest resolution to the lowest. Slices of a volume count as
+            separate images: ``batch * depth`` of them.
         """
+        if self._dim == 2 and x.ndim == 5:
+            x = x.transpose(1, 2).flatten(0, 1)
+        if min(x.shape[2:]) < self._min_input and not self._warned:
+            self._warned = True
+            logger.warning(
+                "Inputs of %s are too small for this discriminator (minimum %d per side), so "
+                "they get no adversarial loss.%s",
+                tuple(x.shape[2:]),
+                self._min_input,
+                " Use dim=2 to judge slices." if self._dim == 3 else "",
+            )
         outputs = []
         for i, disc in enumerate(self.discriminators):
             if i > 0:

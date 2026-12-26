@@ -189,3 +189,28 @@ class TestDiscriminatorEdgeCases:
         out2 = disc2(x)
 
         assert torch.allclose(out1, out2)
+
+
+def test_slice_discriminator_judges_thin_stacks(caplog) -> None:
+    from medtokenizers.training.losses import VQGANLoss
+
+    thin = torch.rand(2, 1, 8, 64, 64)
+    assert MultiScale(dim=3, ndf=8)(thin) == []
+    assert "no adversarial loss" in caplog.text
+    slices = MultiScale(dim=2, ndf=8).eval()
+    out = slices(thin)
+    assert len(out) >= 2 and out[0].shape[0] == 2 * 8
+    # sample 1, slice 3 is judged by itself
+    torch.testing.assert_close(
+        slices(thin[1, :, 3][None])[0][0], out[0][8 + 3], atol=1e-5, rtol=1e-4
+    )
+
+    loss = VQGANLoss(
+        dim=3,
+        perceptual_weight=0,
+        discriminator_start_iter=0,
+        discriminator_config={"dim": 2, "ndf": 8},
+    )
+    fake = thin.clone().requires_grad_(True)
+    _, terms = loss.generator_step(thin, fake)
+    assert "adversarial_loss" in terms
